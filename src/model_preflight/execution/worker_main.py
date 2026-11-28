@@ -191,6 +191,8 @@ def _find_inputs_and_target(batch: Any) -> tuple[Any | None, Any | None]:
                     "images",
                     "image",
                     "pixel_values",
+                    "input_ids",
+                    "inputs_embeds",
                     "features",
                     "feats",
                 )
@@ -465,6 +467,9 @@ def _validation_stage(
 def _export_inputs(batch: Any) -> tuple[tuple[Any, ...], dict[str, Any]] | None:
     import torch
 
+    if isinstance(batch, dict) and ("input_ids" in batch or "inputs_embeds" in batch):
+        names = ("input_ids", "inputs_embeds", "attention_mask", "token_type_ids", "position_ids")
+        return (), {key: batch[key] for key in names if key in batch}
     inputs, _ = _find_inputs_and_target(batch)
     if isinstance(inputs, torch.Tensor):
         return (inputs,), {}
@@ -755,6 +760,18 @@ def _raised_diagnostic(
     severity = Severity.ERROR
     if isinstance(exception, ModuleNotFoundError):
         code = "SRC002"
+    elif isinstance(exception, FileNotFoundError):
+        code = "FIX001"
+        classification = Classification.INCONCLUSIVE
+        severity = Severity.WARNING
+    elif isinstance(exception, MemoryError) or (
+        isinstance(exception, RuntimeError)
+        and "defaultcpuallocator" in lowered
+        and ("allocate memory" in lowered or "out of memory" in lowered)
+    ):
+        code = "CHK001"
+        classification = Classification.INCONCLUSIVE
+        severity = Severity.WARNING
     elif isinstance(exception, PermissionError) and "network access is disabled" in lowered:
         code = "NET001"
     elif stage == StageName.ABSTRACT_FORWARD.value:
