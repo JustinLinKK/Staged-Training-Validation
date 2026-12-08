@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from Preflight_checker.plugin import ProbeSpec, SpeculativePreflight, _cpu_probe, check_request, probe_from_environment, submit_with_speculation
+from Preflight_checker.plugin import DockerStaticChecker, ProbeSpec, SpeculativePreflight, _cpu_probe, check_request, probe_from_environment, submit_with_speculation
 
 
 def test_static_rejection_never_submits(tmp_path: Path) -> None:
@@ -83,6 +83,50 @@ def test_protocol_checks_source_without_executing_it(tmp_path: Path) -> None:
     })
     assert report["admitted"] is True
     assert not marker.exists()
+
+
+def test_missing_import_requires_evidence_from_the_candidate_environment() -> None:
+    source = "import preflight_test_missing_package_8367b4\n"
+    unknown = check_request({"version": 1, "source": source})
+    proven_missing = check_request({"version": 1, "source": source, "available_modules": []})
+    assert unknown["admitted"] is True
+    assert proven_missing["admitted"] is False
+    assert "unavailable_import" in proven_missing["issues"]
+
+
+def test_docker_static_checker_does_not_use_controller_imports(monkeypatch) -> None:
+    captured = {}
+
+    def fake_run(_command, *, input, **_kwargs):
+        captured.update(json.loads(input))
+        report = check_request(captured)
+        return subprocess.CompletedProcess(_command, 0, json.dumps(report), "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    report = DockerStaticChecker()("import preflight_test_missing_package_8367b4\n")
+    assert "available_modules" not in captured
+    assert report["admitted"] is True
+
+
+def test_lightweight_docker_image_runs_real_static_request() -> None:
+    """The built image must run the plugin entrypoint, not just build."""
+    if not shutil.which("docker"):
+        pytest.skip("Docker CLI is unavailable")
+    daemon = subprocess.run(["docker", "info"], capture_output=True, text=True, timeout=15)
+    if daemon.returncode != 0:
+        pytest.skip("Docker daemon is unavailable")
+
+    root = Path(__file__).resolve().parents[2]
+    image = f"lightning-preflight-test-{uuid.uuid4().hex[:12]}"
+    try:
+        subprocess.run(
+            ["docker", "build", "-q", "-t", image, "-f", str(root / "Dockerfile"), str(root)],
+            check=True, capture_output=True, text=True, timeout=180,
+        )
+        report = DockerStaticChecker(image, timeout_seconds=30)("import torch\n")
+        assert report["admitted"] is True
+    finally:
+        subprocess.run(["docker", "image", "rm", image], capture_output=True, text=True, timeout=30)
 
 
 def test_protocol_uses_caller_shared_memory_not_small_container_default(tmp_path: Path) -> None:

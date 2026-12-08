@@ -17,6 +17,7 @@ import tempfile
 import time
 import traceback
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Thread
@@ -24,6 +25,7 @@ from typing import Any
 
 from model_preflight.core.diagnostics import Diagnostic
 from model_preflight.core.enums import Classification, Severity, StageName, StageStatus
+from model_preflight.execution.device_name import DeviceName
 from model_preflight.execution.resource_limits import apply_resource_limits
 from model_preflight.execution.worker_protocol import PROTOCOL_VERSION, WorkerResponse
 from model_preflight.reporting.stacktrace import compact_stacktrace
@@ -55,13 +57,62 @@ def _block_network(event: str, _args: tuple[Any, ...]) -> None:
         raise PermissionError("network access is disabled by Model Preflight")
 
 
+class MissingAdapterContext(KeyError):
+    """An adapter requested a context value the checker did not provide."""
+
+
+class UnsupportedFramework(Exception):
+    """The adapter returned a recognized model outside this PyTorch checker."""
+
+
+def _is_sklearn_estimator(model: Any) -> bool:
+    module = sys.modules.get("sklearn.base")
+    base = getattr(module, "BaseEstimator", None) if module is not None else None
+    return isinstance(base, type) and isinstance(model, base)
+
+
+class AdapterContext(dict[str, Any]):
+    def __missing__(self, key: str) -> Any:
+        raise MissingAdapterContext(key)
+
+
 def _context(manifest: dict[str, Any], scenario: dict[str, Any], device: str) -> dict[str, Any]:
-    return {
+    return AdapterContext({
         "manifest": manifest,
         "scenario": scenario,
-        "device": device,
+        "device": DeviceName(device),
         "fixture_root": manifest["task"].get("fixture_root"),
-    }
+    })
+
+
+@contextmanager
+def _track_pretrained_load_failures(failures: list[str]):
+    """Do not mistake a caught timm weight-load error for a validated model."""
+    try:
+        import timm
+    except (ImportError, OSError):
+        yield
+        return
+    original = getattr(timm, "create_model", None)
+    if not callable(original):
+        yield
+        return
+
+    def tracked(*args: Any, **kwargs: Any) -> Any:
+        pretrained = kwargs.get("pretrained", args[1] if len(args) > 1 else False)
+        try:
+            return original(*args, **kwargs)
+        except Exception as exc:
+            if pretrained is True:
+                name = str(args[0])[:80] if args else "unknown"
+                failures.append(f"{name}:{type(exc).__name__}")
+            raise
+
+    timm.create_model = tracked
+    try:
+        yield
+    finally:
+        timm.create_model = original
 
 
 def _load(manifest: dict[str, Any]) -> Any:
@@ -83,13 +134,32 @@ def _construct(
     device: str = "cpu",
     runtime_evidence: dict[str, Any] | None = None,
     reduction_allowed: bool = False,
-) -> tuple[Any, Any, Any | None, dict[str, Any]]:
+) -> tuple[Any, Any, Any | None, dict[str, Any], dict[str, Any]]:
     import torch
 
-    adapter = _load(manifest)
-    context = _context(manifest, scenario, device)
-    model = _candidate_call("construction", adapter.build_model, context)
+    pretrained_failures: list[str] = []
+    with _track_pretrained_load_failures(pretrained_failures):
+        try:
+            adapter = _load(manifest)
+            context = _context(manifest, scenario, device)
+            model = _candidate_call("construction", adapter.build_model, context)
+        except CandidateRaised:
+            if not pretrained_failures:
+                raise
+            model = None
+    if pretrained_failures:
+        raise CandidateRaised(
+            "pretrained_weights",
+            RuntimeError(
+                "pretrained weights were unavailable in the CPU environment: "
+                + ", ".join(pretrained_failures)
+            ),
+            "",
+        )
     if not isinstance(model, torch.nn.Module):
+        if _is_sklearn_estimator(model):
+            raise CandidateRaised("unsupported_framework", UnsupportedFramework(
+                "scikit-learn estimators are outside the PyTorch checker contract"), "")
         raise ConfirmedFailure(
             "CON001",
             f"build_model returned {type(model).__name__}, expected torch.nn.Module",
@@ -158,7 +228,7 @@ def _construct(
         evidence["optimizer_type"] = (
             f"{type(result_optimizer).__module__}.{type(result_optimizer).__qualname__}"
         )
-    return adapter, model, result_optimizer, evidence
+    return adapter, model, result_optimizer, evidence, context
 
 
 def _describe(value: Any, depth: int = 0) -> Any:
@@ -210,6 +280,7 @@ def _find_inputs_and_target(batch: Any) -> tuple[Any | None, Any | None]:
                     "x",
                     "images",
                     "image",
+                    "img",
                     "pixel_values",
                     "features",
                     "feats",
@@ -221,7 +292,7 @@ def _find_inputs_and_target(batch: Any) -> tuple[Any | None, Any | None]:
         target = next(
             (
                 batch[key]
-                for key in ("targets", "target", "labels", "label", "y")
+                for key in ("targets", "target", "labels", "label", "y", "reg")
                 if key in batch
             ),
             None,
@@ -292,7 +363,7 @@ def _build_batch(
             f"adapter does not define {method_name}",
             {},
         )
-    return _candidate_call("fixture", method, scenario, device)
+    return _candidate_call("fixture", method, scenario, DeviceName(device))
 
 
 def _validate_batch(batch: Any, manifest: dict[str, Any]) -> dict[str, Any]:
@@ -334,7 +405,7 @@ def _validate_batch(batch: Any, manifest: dict[str, Any]) -> dict[str, Any]:
 
 
 def _construct_stage(manifest: dict[str, Any], scenario: dict[str, Any]) -> dict[str, Any]:
-    _, _, _, evidence = _construct(manifest, scenario, optimizer=True)
+    _, _, _, evidence, _ = _construct(manifest, scenario, optimizer=True)
     return evidence
 
 
@@ -367,7 +438,7 @@ def _cpu_training_stage(
 ) -> dict[str, Any]:
     import torch
 
-    adapter, model, optimizer, evidence = _construct(
+    adapter, model, optimizer, evidence, context = _construct(
         manifest, scenario, optimizer=True, runtime_evidence=runtime_evidence,
         reduction_allowed=reduction_allowed,
     )
@@ -375,7 +446,8 @@ def _cpu_training_stage(
     batch = _build_batch(adapter, manifest, scenario, "cpu")
     _validate_batch(batch, manifest)
     _candidate_call("training", model.train)
-    steps = 2 if manifest["scenarios"].get("stateful_two_steps", False) else 1
+    epochs = int(manifest["scenarios"].get("cpu_epochs", 2))
+    steps = max(epochs, 2 if manifest["scenarios"].get("stateful_two_steps", False) else 1)
     final_loss = None
     captured_outputs: list[Any] = []
     output_handle = model.register_forward_hook(
@@ -383,7 +455,10 @@ def _cpu_training_stage(
     )
     execution_started = time.monotonic()
     try:
-        for _ in range(steps):
+        for step in range(steps):
+            if step and step < epochs:
+                batch = _build_batch(adapter, manifest, scenario, "cpu")
+                _validate_batch(batch, manifest)
             captured_outputs.clear()
             optimizer.zero_grad(set_to_none=True)
             with torch.autograd.detect_anomaly(check_nan=True):
@@ -392,7 +467,7 @@ def _cpu_training_stage(
                     adapter.training_step,
                     model,
                     batch,
-                    _context(manifest, scenario, "cpu"),
+                    context,
                 )
                 if captured_outputs:
                     _validate_output_contract(captured_outputs[-1], manifest)
@@ -463,6 +538,7 @@ def _cpu_training_stage(
         {
             "loss": final_loss,
             "steps": steps,
+            "epochs": epochs,
             "batch": _describe(batch),
             "parameters_with_gradients": len(with_grad),
         }
@@ -476,7 +552,7 @@ def _validation_stage(
 ) -> dict[str, Any]:
     import torch
 
-    adapter, model, _, evidence = _construct(
+    adapter, model, _, evidence, context = _construct(
         manifest, scenario, optimizer=False, runtime_evidence=runtime_evidence,
         reduction_allowed=reduction_allowed,
     )
@@ -493,7 +569,7 @@ def _validation_stage(
             validation_step,
             model,
             batch,
-            _context(manifest, scenario, "cpu"),
+            context,
         )
     _check_tensor_finite(output, "NUM001", "validation output is non-finite")
     _validate_output_contract(output, manifest)
@@ -614,14 +690,21 @@ def _abstract_meta_stage(
 
 def _unsupported_abstract(raised: CandidateRaised) -> bool:
     message = str(raised.original).lower()
-    return isinstance(raised.original, NotImplementedError) or any(
-        term in message
-        for term in (
-            "no meta",
-            "meta tensor",
-            "fake tensor",
-            "not implemented",
-            "data-dependent",
+    return (
+        isinstance(raised.original, NotImplementedError)
+        or type(raised.original).__name__ == "DataDependentOutputException"
+        or any(
+            term in message
+            for term in (
+                "no meta",
+                "meta tensor",
+                "fake tensor",
+                "not implemented",
+                "data-dependent",
+                "unsupported scalartype",
+                "_apply(): couldn't swap",
+                "unsupported autocast device_type 'meta'",
+            )
         )
     )
 
@@ -631,7 +714,7 @@ def _abstract_real_cpu_stage(
 ) -> dict[str, Any]:
     import torch
 
-    adapter, model, _, evidence = _construct(
+    adapter, model, _, evidence, context = _construct(
         manifest, scenario, optimizer=False, device="cpu"
     )
     batch = _build_batch(adapter, manifest, scenario, "cpu")
@@ -646,7 +729,7 @@ def _abstract_real_cpu_stage(
             adapter.training_step,
             model,
             batch,
-            _context(manifest, scenario, "cpu"),
+            context,
         )
     finally:
         handle.remove()
@@ -795,8 +878,25 @@ def _raised_diagnostic(
     code = "CHK001"
     classification = Classification.CONFIRMED
     severity = Severity.ERROR
-    if isinstance(exception, ModuleNotFoundError):
+    if isinstance(exception, UnsupportedFramework):
+        code = "ENV004"
+        classification = Classification.INCONCLUSIVE
+        severity = Severity.WARNING
+    elif isinstance(exception, MissingAdapterContext):
+        code = "ENV003"
+        classification = Classification.INCONCLUSIVE
+        severity = Severity.WARNING
+    elif raised.area == "pretrained_weights":
+        code = "ENV002"
+        classification = Classification.INCONCLUSIVE
+        severity = Severity.WARNING
+    elif isinstance(exception, ModuleNotFoundError):
         code = "SRC002"
+    elif (raised.area == "import" and isinstance(exception, OSError)
+          and exception.errno in {errno.EROFS, errno.EACCES, errno.EPERM, errno.ENOENT}):
+        code = "ENV001"
+        classification = Classification.INCONCLUSIVE
+        severity = Severity.WARNING
     elif isinstance(exception, PermissionError) and "network access is disabled" in lowered:
         code = "NET001"
     elif stage == StageName.ABSTRACT_FORWARD.value:
@@ -941,6 +1041,15 @@ def _captured(stream: Any, limit: int) -> str:
     return value
 
 
+def _configure_cpu_backend(torch: Any, cpu_threads: int) -> None:
+    torch.set_num_threads(cpu_threads)
+    torch.set_num_interop_threads(1)
+    # Disposable validation workers have a strict virtual-address-space limit.
+    # oneDNN can fail to create an otherwise valid convolution primitive under
+    # that limit; GPU candidates do not use this CPU-only backend.
+    torch.backends.mkldnn.enabled = False
+
+
 def main() -> None:
     request = json.loads(sys.stdin.read())
     protocol_fd, output, errors = _capture_protocol()
@@ -972,8 +1081,7 @@ def main() -> None:
             probe.join()
         import torch
 
-        torch.set_num_threads(cpu_threads)
-        torch.set_num_interop_threads(1)
+        _configure_cpu_backend(torch, cpu_threads)
         response = _run(request)
         response.evidence["cpu_threads"] = torch.get_num_threads()
     except BaseException as exc:

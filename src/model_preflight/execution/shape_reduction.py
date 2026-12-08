@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import importlib
 import inspect
 import math
 import operator
@@ -12,6 +13,7 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any, cast
+from unittest.mock import patch
 
 import torch
 from torch import nn
@@ -19,6 +21,7 @@ from torch.fx import GraphModule, Node, Tracer
 from torch.fx.passes.shape_prop import ShapeProp
 from torch.nn import functional as F
 
+from model_preflight.execution.device_name import DeviceName
 from model_preflight.execution.worker_protocol import SHAPE_REDUCER_REVISION
 
 
@@ -58,8 +61,88 @@ def _check_mamba_call(module: Any, args: Any, kwargs: Any) -> None:
 
 
 class _ReductionTracer(Tracer):
+    def call_module(
+        self, module: nn.Module, forward: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
+    ) -> Any:
+        # A criterion constructed inside training_step is not a submodule of
+        # the workflow, so an ordinary call_module node would have no target.
+        if module not in self.submodule_paths:
+            if type(module) is nn.MSELoss:
+                return self.create_proxy(
+                    "call_function", F.mse_loss, args,
+                    {**kwargs, "reduction": module.reduction},
+                )
+            if type(module) is nn.SmoothL1Loss:
+                return self.create_proxy(
+                    "call_function", F.smooth_l1_loss, args,
+                    {**kwargs, "beta": module.beta, "reduction": module.reduction},
+                )
+            if type(module) is nn.CrossEntropyLoss and module.weight is None:
+                return self.create_proxy(
+                    "call_function", F.cross_entropy, args,
+                    {**kwargs, "ignore_index": module.ignore_index,
+                     "reduction": module.reduction,
+                     "label_smoothing": module.label_smoothing},
+                )
+            if (type(module) is nn.BCEWithLogitsLoss
+                    and module.weight is None and module.pos_weight is None):
+                return self.create_proxy(
+                    "call_function", F.binary_cross_entropy_with_logits, args,
+                    {**kwargs, "reduction": module.reduction},
+                )
+            supported_losses = {
+                nn.MSELoss, nn.SmoothL1Loss, nn.CrossEntropyLoss, nn.BCEWithLogitsLoss,
+            }
+            if (
+                module._modules
+                and next(module.parameters(), None) is None
+                and next(module.buffers(), None) is None
+                and all(
+                    type(child) in supported_losses
+                    for child in module.modules() if child is not module
+                )
+            ):
+                return forward(*args, **kwargs)
+        return super().call_module(module, forward, args, kwargs)
+
     def is_leaf_module(self, module: nn.Module, qualified_name: str) -> bool:
-        return _mamba_kind(module) is not None or super().is_leaf_module(module, qualified_name)
+        return (
+            _mamba_kind(module) is not None
+            or _is_timm_backbone(module)
+            or super().is_leaf_module(module, qualified_name)
+        )
+
+
+def _is_timm_backbone(module: nn.Module) -> bool:
+    return (
+        type(module).__module__.startswith("timm.models.")
+        and type(getattr(module, "num_features", None)) is int
+    )
+
+
+@contextmanager
+def _meta_without_timm_weights(model: nn.Module) -> Iterator[None]:
+    """Build only the disposable shape probe without downloading pretrained values.
+
+    The real CPU model retains its loaded weights. A different architecture is
+    rejected by the existing CPU/meta model-signature comparison.
+    """
+    if not any(_is_timm_backbone(module) for module in model.modules()):
+        yield
+        return
+    import timm
+
+    create_model = timm.create_model
+
+    def create_without_weights(*args: Any, **kwargs: Any) -> nn.Module:
+        if len(args) > 1 and args[1] is True:
+            args = (args[0], False, *args[2:])
+        if kwargs.get("pretrained") is True:
+            kwargs = {**kwargs, "pretrained": False}
+        return create_model(*args, **kwargs)
+
+    with patch.object(timm, "create_model", create_without_weights):
+        yield
 
 
 def _trace(model: Any, concrete_args: Any = None) -> GraphModule:
@@ -218,17 +301,47 @@ def _contract(value: Any) -> Any:
     return type(value).__name__
 
 
+def _meta_batch(builder: Any, scenario: Any) -> Any:
+    # Fixture transforms may use ordinary CPU scalar random draws (for example,
+    # torchvision RandomResizedCrop calls .item()). Only their returned tensors
+    # need to be meta; keeping the default device meta would break those draws.
+    with torch.device("cpu"):
+        batch = builder(scenario, DeviceName("meta"))
+
+    def ensure_meta(value: Any) -> Any:
+        if isinstance(value, torch.Tensor) and value.device.type != "meta":
+            raise UnsupportedReduction("non_meta_fixture_batch")
+        return value
+
+    torch.fx.node.map_aggregate(batch, ensure_meta)
+    return batch
+
+
 class _Workflow(nn.Module):
     def __init__(self, model: Any, adapter: Any, context: Any, validation: bool) -> None:
         super().__init__()
         self.model = model
         self.adapter = adapter
+        for index, value in enumerate(vars(adapter).values()):
+            if isinstance(value, nn.Module):
+                self.add_module(f"_adapter_owned_{index}", value)
         self.context = context
         self.validation = validation
 
     def forward(self, batch: Any) -> Any:
         step = self.adapter.validation_step if self.validation else self.adapter.training_step
         return step(self.model, batch, self.context)
+
+
+def _depends_on_model(node: Node, cache: dict[Node, bool]) -> bool:
+    if node not in cache:
+        target = str(node.target)
+        cache[node] = (
+            (node.op in {"call_module", "get_attr"}
+             and (target == "model" or target.startswith("model.")))
+            or any(_depends_on_model(parent, cache) for parent in node.all_input_nodes)
+        )
+    return cache[node]
 
 
 def _workflow_signature(
@@ -242,7 +355,7 @@ def _workflow_signature(
     if not validation:
         adapter.build_optimizer(model, context)
     builder = adapter.build_validation_batch if validation else adapter.build_train_batch
-    batch = builder(context["scenario"], "meta")
+    batch = _meta_batch(builder, context["scenario"])
     model.train(not validation)
     placeholder: Any = torch.fx.PH  # type: ignore[attr-defined]
     structure = torch.fx.node.map_aggregate(
@@ -256,8 +369,10 @@ def _workflow_signature(
         "reciprocal", "pow", "float_power", "div", "divide", "true_divide", "truediv",
         "__pow__", "__truediv__",
     }
-    steps = 1 if validation else (
-        2 if context.get("manifest", {}).get("scenarios", {}).get("stateful_two_steps") else 1
+    configured_scenarios = context.get("manifest", {}).get("scenarios", {})
+    steps = 1 if validation else max(
+        int(configured_scenarios.get("cpu_epochs", 1)),
+        2 if configured_scenarios.get("stateful_two_steps") else 1,
     )
     signatures = []
     for _ in range(steps):
@@ -266,6 +381,7 @@ def _workflow_signature(
                 _Workflow(model, adapter, context, validation),
                 concrete_args={"batch": structure},
             )
+        model_dependencies: dict[Node, bool] = {}
         for node in graph.graph.nodes:
             if node.op == "call_module":
                 module = graph.get_submodule(str(node.target))
@@ -275,7 +391,12 @@ def _workflow_signature(
                 str(node.target) if node.op == "call_method"
                 else getattr(node.target, "__name__", "") if node.op == "call_function" else ""
             )
-            if name.rstrip("_") in sensitive or name in sensitive:
+            # An input/target-only transformation has identical operands at
+            # original and reduced widths. Keep the conservative rejection
+            # when a sensitive operation consumes any model-derived value.
+            if (name.rstrip("_") in sensitive or name in sensitive) and _depends_on_model(
+                node, model_dependencies
+            ):
                 raise UnsupportedReduction(f"numerically_sensitive_operation:{name}")
         signatures.append(_graph_signature(graph))
     return signatures
@@ -401,6 +522,17 @@ def _plan(graph: GraphModule, settings: dict[str, Any]) -> dict[str, dict[str, i
         if node.op == "output":
             torch.fx.map_arg(node.args, lambda n: pin(n))
             continue
+        if (
+            node.op == "call_function"
+            and node.target is getattr(torch.fx._symbolic_trace, "_assert_is_none", None)
+            and len(node.args) == 2
+            and isinstance(node.args[0], Node)
+            and node.args[0].op == "placeholder"
+            and not node.users
+        ):
+            # FX inserts this guard for a concrete optional-None argument.
+            # ShapeProp already executed it with the adapter's real value.
+            continue
         if node.op == "call_module":
             module: Any = graph.get_submodule(str(node.target))
             if type(module) in _TRANSFORMERS or _mamba_kind(module) is not None:
@@ -416,6 +548,17 @@ def _plan(graph: GraphModule, settings: dict[str, Any]) -> dict[str, dict[str, i
             if type(module) in {nn.MultiheadAttention, nn.Embedding}:
                 # Opaque fixed-width boundaries; never change Q/K/V, heads or vocabulary.
                 torch.fx.map_arg((node.args, node.kwargs), lambda n: pin(n))
+                continue
+            if _is_timm_backbone(module):
+                # Preserve the pretrained backbone exactly. Only independent
+                # downstream heads may be narrowed after its fixed 2-D output.
+                if len(node.args) != 1 or node.kwargs:
+                    raise UnsupportedReduction("unsupported_timm_call")
+                output_shape = _shape(node)
+                if len(output_shape) != 2 or output_shape[1] != module.num_features:
+                    raise UnsupportedReduction("unsupported_timm_output")
+                torch.fx.map_arg(node.args, lambda n: pin(n))
+                features[node] = (group(output_shape[1], True), 1, 1)
                 continue
             source = node.args[0]
             if not isinstance(source, Node):
@@ -477,6 +620,58 @@ def _plan(graph: GraphModule, settings: dict[str, Any]) -> dict[str, dict[str, i
                     raise UnsupportedReduction("broadcast_residual")
                 parents[root(b[0])] = root(a[0])
                 features[node] = a
+        elif node.op == "call_function" and node.target in {operator.mul, torch.mul}:
+            left, right = node.args[:2]
+            if isinstance(left, Node) and isinstance(right, Node):
+                try:
+                    broadcast_shape = torch.broadcast_shapes(_shape(left), _shape(right))
+                except RuntimeError:
+                    raise UnsupportedReduction("broadcast_multiplication") from None
+                if broadcast_shape != _shape(node):
+                    raise UnsupportedReduction("broadcast_multiplication")
+                # A gate is a fixed-width boundary. Do not infer that one
+                # operand's channels can be removed independently of the other's.
+                pin(left)
+                pin(right)
+            elif isinstance(left, Node) != isinstance(right, Node):
+                tensor = left if isinstance(left, Node) else right
+                scalar = right if isinstance(left, Node) else left
+                if type(scalar) not in {int, float} or _shape(tensor) != _shape(node):
+                    raise UnsupportedReduction("broadcast_multiplication")
+                dtype = getattr(tensor.meta.get("tensor_meta"), "dtype", None)
+                try:
+                    limit = math.sqrt(torch.finfo(dtype).max)
+                except (TypeError, ValueError):
+                    raise UnsupportedReduction("unsupported_scalar_multiplication") from None
+                if not math.isfinite(scalar) or abs(scalar) > limit:
+                    raise UnsupportedReduction("extreme_scalar_multiplication")
+                # Scalar scaling preserves shape, but never propagates a
+                # reducible channel group across this numeric boundary.
+                pin(tensor)
+            else:
+                raise UnsupportedReduction("broadcast_multiplication")
+        elif node.op == "call_function" and node.target is operator.sub:
+            left, right = node.args[:2]
+            if isinstance(left, Node) and isinstance(right, Node):
+                if _shape(left) != _shape(right) or _shape(left) != _shape(node):
+                    raise UnsupportedReduction("broadcast_subtraction")
+                # Keep both operands at their original width; independent
+                # downstream hidden layers may still be reduced safely.
+                pin(left)
+                pin(right)
+            elif (type(left) is float and left == 1.0
+                  and isinstance(right, Node) and _shape(right) == _shape(node)):
+                # A sigmoid-gate complement retains the gate's original channels.
+                pin(right)
+            else:
+                raise UnsupportedReduction("unsupported_subtraction")
+        elif node.op == "call_function" and node.target in {F.softmax, torch.softmax, F.normalize}:
+            source = node.args[0]
+            if not isinstance(source, Node) or _shape(source) != _shape(node):
+                raise UnsupportedReduction("unsupported_normalization")
+            # Normalization couples channels along its selected axis. Keep
+            # the input width fixed; independent hidden layers may shrink.
+            pin(source)
         elif node.op == "call_function" and node.target is torch.cat:
             torch.fx.map_arg(node.args, lambda n: pin(n))
             # Concatenated widths are fixed; closed regions on either side may still shrink.
@@ -489,6 +684,20 @@ def _plan(graph: GraphModule, settings: dict[str, Any]) -> dict[str, dict[str, i
             node.op == "call_method" and node.target == "flatten"
         ):
             _flatten(node.args[0], node, features)
+        elif node.op == "call_method" and node.target == "float":
+            # Some candidate adapters call float() on an already-float32
+            # tabular input. This is a shape- and dtype-preserving identity;
+            # an actual cast remains an unsupported width boundary.
+            if (
+                len(node.args) != 1 or node.kwargs
+                or not isinstance(node.args[0], Node)
+                or _shape(node.args[0]) != _shape(node)
+                or getattr(node.args[0].meta.get("tensor_meta"), "dtype", None) != torch.float32
+                or getattr(node.meta.get("tensor_meta"), "dtype", None) != torch.float32
+            ):
+                raise UnsupportedReduction("unsupported_float_cast")
+            if node.args[0] in features:
+                features[node] = features[node.args[0]]
         elif node.op == "call_method" and node.target in {"squeeze", "unsqueeze", "contiguous"}:
             source = node.args[0]
             if source in features:
@@ -644,6 +853,20 @@ def reduce_model(
             raise UnsupportedReduction("shared_tensor_storage")
         if any(p._backward_hooks or p._post_accumulate_grad_hooks for _, p in parameters):
             raise UnsupportedReduction("custom_parameter_hooks")
+        # Stateful adapter modules are outside the resized model and could
+        # retain stale optimizer/shape state. Parameter-free losses can be
+        # traced after _Workflow registers them as separate submodules.
+        model_module_ids = {id(module) for _, module in modules}
+        if any(
+            isinstance(value, nn.Module)
+            and (
+                any(True for _ in value.parameters())
+                or any(True for _ in value.buffers())
+                or any(id(child) in model_module_ids for child in value.modules())
+            )
+            for value in vars(adapter).values()
+        ):
+            raise UnsupportedReduction("adapter_owned_module")
         for method in (adapter.training_step, adapter.validation_step):
             try:
                 source = inspect.getsource(method)
@@ -699,11 +922,17 @@ def reduce_model(
                     builder(copy.deepcopy(context["scenario"]), "cpu"),
                     lambda value: _check_numeric_range(value, "batch"),
                 )
+        # The first optimizer construction lazily imports torch._dynamo. It
+        # creates scalar tensors during import, so initialize it on the CPU
+        # before the disposable model enters the meta-device context.
+        with _preserve_rng():
+            importlib.import_module("torch._dynamo")
         with _preserve_rng(), torch.device("meta"):
             probe_adapter = copy.deepcopy(adapter)
             probe_context = copy.deepcopy({**context, "device": "meta"})
             initial_context = copy.deepcopy(probe_context)
-            probe = probe_adapter.build_model(probe_context)
+            with _meta_without_timm_weights(model):
+                probe = probe_adapter.build_model(probe_context)
             original_modules = {id(module) for _, module in modules}
             if any(id(module) in original_modules for module in probe.modules()) or any(
                 tensor.device.type != "meta" for tensor in [*probe.parameters(), *probe.buffers()]
@@ -714,7 +943,7 @@ def reduce_model(
             before_optimizer = _optimizer_signature(probe, probe_adapter, probe_context)
             input_probe, input_adapter = copy.deepcopy((probe, probe_adapter))
             input_adapter.build_optimizer(input_probe, probe_context)
-            batch = input_adapter.build_train_batch(probe_context["scenario"], "meta")
+            batch = _meta_batch(input_adapter.build_train_batch, probe_context["scenario"])
             input_probe.train()
             graph_probe = copy.deepcopy(input_probe)
             inputs: list[tuple[Any, Any]] = []
@@ -735,15 +964,20 @@ def reduce_model(
                 if _mamba_kind(graph_probe) is not None:
                     _check_mamba_call(graph_probe, inputs[0][0], inputs[0][1])
             else:
-                graph = _trace(graph_probe)
-                bound = inspect.signature(graph.forward).bind(*inputs[0][0], **inputs[0][1])
+                bound = inspect.signature(graph_probe.forward).bind(
+                    *inputs[0][0], **inputs[0][1]
+                )
                 bound.apply_defaults()
+                # Trace the optional-None branch that the adapter actually
+                # called, rather than treating its default as a Proxy tensor.
+                none_args = {name: None for name, value in bound.arguments.items() if value is None}
+                graph = _trace(graph_probe, concrete_args=none_args or None)
                 cast(Any, ShapeProp)(graph).propagate(*bound.arguments.values())
                 plan = _plan(graph, settings)
             if not plan:
                 raise UnsupportedReduction("no_reducible_hidden_dimensions")
-            validation_batch = copy.deepcopy(probe_adapter).build_validation_batch(
-                probe_context["scenario"], "meta"
+            validation_batch = _meta_batch(
+                copy.deepcopy(probe_adapter).build_validation_batch, probe_context["scenario"]
             )
             before_train = _workflow_signature(probe, probe_adapter, probe_context, False, batch)
             before_eval = _workflow_signature(
@@ -754,8 +988,8 @@ def reduce_model(
                 validation_batch,
             )
             validation_probe, validation_adapter = copy.deepcopy((probe, probe_adapter))
-            validation_batch = validation_adapter.build_validation_batch(
-                probe_context["scenario"], "meta"
+            validation_batch = _meta_batch(
+                validation_adapter.build_validation_batch, probe_context["scenario"]
             )
             validation_probe.eval()
             with torch.no_grad():
@@ -787,14 +1021,14 @@ def reduce_model(
                 raise UnsupportedReduction("required_gradients_changed")
             input_probe, input_adapter = copy.deepcopy((probe, probe_adapter))
             input_adapter.build_optimizer(input_probe, probe_context)
-            batch = input_adapter.build_train_batch(probe_context["scenario"], "meta")
+            batch = _meta_batch(input_adapter.build_train_batch, probe_context["scenario"])
             input_probe.train()
             reduced_train = _contract(
                 input_adapter.training_step(input_probe, batch, probe_context)
             )
             validation_probe, validation_adapter = copy.deepcopy((probe, probe_adapter))
-            validation_batch = validation_adapter.build_validation_batch(
-                probe_context["scenario"], "meta"
+            validation_batch = _meta_batch(
+                validation_adapter.build_validation_batch, probe_context["scenario"]
             )
             validation_probe.eval()
             with torch.no_grad():

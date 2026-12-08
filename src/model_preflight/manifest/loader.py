@@ -106,6 +106,7 @@ def load_manifest(path: str | Path) -> Manifest:
             },
             precision=tuple(scenario_raw.get("precision", ["fp32"])),
             stateful_two_steps=bool(scenario_raw.get("stateful_two_steps", False)),
+            cpu_epochs=int(scenario_raw.get("cpu_epochs", 2)),
         ),
         target=TargetConfig(profile=raw["target"]["profile"]),
         execution=ExecutionConfig(

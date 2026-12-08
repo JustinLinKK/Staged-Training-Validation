@@ -7,7 +7,7 @@ MISSING = "preflight_test_missing_package_8367b4"
 
 
 def test_rejects_unavailable_top_level_package_before_training():
-    report = check_source(f"import {MISSING} as package\n", shared_memory_bytes=0)
+    report = check_source(f"import {MISSING} as package\n", shared_memory_bytes=0, available_modules=set())
 
     assert report["admitted"] is False
     assert "unavailable_import" in report["issues"]
