@@ -38,6 +38,7 @@ class ScenarioConfig:
     fixture: dict[str, tuple[int, ...]] = field(default_factory=dict)
     precision: tuple[str, ...] = ("fp32",)
     stateful_two_steps: bool = False
+    cpu_epochs: int = 2
 
     def matrix(self) -> list[dict[str, Any]]:
         shapes = self.input_shapes | self.boundary_shapes
@@ -167,6 +168,7 @@ class Manifest:
                 },
                 "precision": list(self.scenarios.precision),
                 "stateful_two_steps": self.scenarios.stateful_two_steps,
+                "cpu_epochs": self.scenarios.cpu_epochs,
             },
             "target": {"profile": self.target.profile},
             "execution": {

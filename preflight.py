@@ -16,6 +16,7 @@ import csv
 import importlib
 import importlib.util
 import io
+import itertools
 import json
 import math
 import os
@@ -1282,7 +1283,18 @@ class SourceResourceChecker:
                         self.class_constants[f"{statement.name}.{target.id}"] = member.value.value
         self.assignments = {}
         for scope in ast.walk(tree):
-            if not isinstance(scope, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef)):
+            main_guard = (
+                isinstance(scope, ast.If)
+                and isinstance(scope.test, ast.Compare)
+                and isinstance(scope.test.left, ast.Name)
+                and scope.test.left.id == "__name__"
+                and len(scope.test.ops) == 1
+                and isinstance(scope.test.ops[0], ast.Eq)
+                and len(scope.test.comparators) == 1
+                and isinstance(scope.test.comparators[0], ast.Constant)
+                and scope.test.comparators[0].value == "__main__"
+            )
+            if not isinstance(scope, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef)) and not main_guard:
                 continue
             values = {}
             if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -1311,7 +1323,7 @@ class SourceResourceChecker:
             return node.value
         if isinstance(node, ast.Name):
             bound = self._binding(node.id, context)
-            if isinstance(bound, (ast.Constant, ast.Attribute)):
+            if isinstance(bound, (ast.Constant, ast.Attribute, ast.IfExp)):
                 return self._integer(bound, context)
             return None
         if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
@@ -1351,6 +1363,7 @@ class SourceResourceChecker:
         if not (pil_rgb or cv2_rgb):
             return None
         dataset = self._dataset_constructor(loader)
+        factory_sizes: dict[str, int] = {}
         if dataset is not None:
             transform = next(
                 (item.value for item in dataset.keywords if item.arg == "transform"),
@@ -1379,6 +1392,32 @@ class SourceResourceChecker:
                 transform = self._binding(transform.id, dataset)
             if isinstance(transform, ast.Call):
                 calls = [transform]
+                if isinstance(transform.func, ast.Name):
+                    factory = next((statement for statement in getattr(self.tree, "body", [])
+                                    if isinstance(statement, ast.FunctionDef)
+                                    and statement.name == transform.func.id), None)
+                    if factory is not None:
+                        if (not factory.args.vararg and not factory.args.kwarg
+                                and not any(isinstance(arg, ast.Starred) for arg in transform.args)
+                                and not any(keyword.arg is None for keyword in transform.keywords)):
+                            parameters = factory.args.posonlyargs + factory.args.args
+                            defaults = [None] * (len(parameters) - len(factory.args.defaults)) + list(factory.args.defaults)
+                            explicit = {keyword.arg: keyword.value for keyword in transform.keywords}
+                            for index, parameter in enumerate(parameters):
+                                supplied = (transform.args[index] if index < len(transform.args)
+                                            else explicit.get(parameter.arg, defaults[index]))
+                                value = self._integer(supplied, transform)
+                                rebound = any(isinstance(item, ast.Name)
+                                              and isinstance(item.ctx, ast.Store)
+                                              and item.id == parameter.arg
+                                              for statement in factory.body for item in ast.walk(statement))
+                                if value is not None and not rebound:
+                                    factory_sizes[parameter.arg] = value
+                        returned = [statement.value for statement in factory.body
+                                    if isinstance(statement, ast.Return)
+                                    and isinstance(statement.value, ast.Call)]
+                        if returned:
+                            calls = returned
         areas = []
         for call in calls:
             if not isinstance(call.func, ast.Attribute) or call.func.attr != "Compose" or not call.args:
@@ -1399,10 +1438,13 @@ class SourceResourceChecker:
                     continue
                 size = transform.args[0]
                 if isinstance(size, (ast.Tuple, ast.List)) and len(size.elts) == 2:
-                    height, width = (self._integer(item, transform) for item in size.elts)
+                    height, width = (factory_sizes.get(item.id) if isinstance(item, ast.Name)
+                                     and item.id in factory_sizes else self._integer(item, transform)
+                                     for item in size.elts)
                     area = height * width if height is not None and width is not None else None
                 elif transform_name != "Resize":
-                    side = self._integer(size, transform)
+                    side = (factory_sizes.get(size.id) if isinstance(size, ast.Name)
+                            and size.id in factory_sizes else self._integer(size, transform))
                     area = side * side if side is not None else None
                 else:
                     area = None
@@ -1497,6 +1539,803 @@ class SourceResourceChecker:
                         "reduce workers/batch/prefetch or enlarge Docker --shm-size before execution"
                     ),
                 }]
+        return []
+
+
+class SourceDenseCacheMemoryChecker:
+    """Bound a full-dataset NumPy cache when its cardinality is explicit."""
+
+    def __init__(self, tree: ast.AST, candidate_memory_limit_bytes: int | None):
+        self.tree = tree
+        self.limit = candidate_memory_limit_bytes
+
+    def diagnostics(self) -> list[dict]:
+        if self.limit is None:
+            return []
+        constants = {
+            target.id: statement.value.value
+            for statement in getattr(self.tree, "body", [])
+            if isinstance(statement, ast.Assign)
+            and isinstance(statement.value, ast.Constant)
+            and type(statement.value.value) is int
+            for target in statement.targets if isinstance(target, ast.Name)
+        }
+        list_stack_risk = self._list_stack_diagnostics(constants)
+        if list_stack_risk:
+            return list_stack_risk
+        split_cache_risk = self._capped_split_cache_diagnostics(constants)
+        if split_cache_risk:
+            return split_cache_risk
+        concat_cache_risk = self._sampled_concat_split_cache_diagnostics()
+        if concat_cache_risk:
+            return concat_cache_risk
+        lazy_cache_risk = self._lazy_dataset_cache_diagnostics(constants)
+        if lazy_cache_risk:
+            return lazy_cache_risk
+        train_limit = constants.get("MAX_TRAIN")
+        sampled_names = {
+            target.id
+            for statement in ast.walk(self.tree)
+            if isinstance(statement, ast.Assign)
+            and any(
+                isinstance(call, ast.Call)
+                and isinstance(call.func, ast.Attribute)
+                and call.func.attr == "sample"
+                and any(
+                    keyword.arg == "n" and isinstance(keyword.value, ast.Name)
+                    and keyword.value.id == "MAX_TRAIN"
+                    for keyword in call.keywords
+                )
+                for call in ast.walk(statement.value)
+            )
+            for target in statement.targets if isinstance(target, ast.Name)
+        }
+        for function in getattr(self.tree, "body", []):
+            guarded_main = (
+                isinstance(function, ast.If)
+                and isinstance(function.test, ast.Compare)
+                and isinstance(function.test.left, ast.Name)
+                and function.test.left.id == "__name__"
+                and len(function.test.ops) == 1
+                and isinstance(function.test.ops[0], ast.Eq)
+                and len(function.test.comparators) == 1
+                and isinstance(function.test.comparators[0], ast.Constant)
+                and function.test.comparators[0].value == "__main__"
+            )
+            if not isinstance(function, ast.FunctionDef) and not guarded_main:
+                continue
+            arguments = function.args.args if isinstance(function, ast.FunctionDef) else []
+            called_with_sampled_data = any(
+                isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+                and isinstance(function, ast.FunctionDef)
+                and call.func.id == function.name and call.args
+                and isinstance(call.args[0], ast.Name)
+                and call.args[0].id in sampled_names
+                for call in ast.walk(self.tree)
+            )
+            if not any(
+                isinstance(call, ast.Call) and name(call.func) == "np.load"
+                for call in ast.walk(function)
+            ):
+                continue
+            local_limits = {
+                target.id: statement.value.value
+                for statement in ast.walk(function)
+                if isinstance(statement, ast.Assign)
+                and isinstance(statement.value, ast.Constant)
+                and type(statement.value.value) is int
+                for target in statement.targets if isinstance(target, ast.Name)
+            }
+            concatenated_names = {
+                target.id
+                for statement in ast.walk(function)
+                if isinstance(statement, ast.Assign)
+                and isinstance(statement.value, ast.Call)
+                and name(statement.value.func) == "np.concatenate"
+                for target in statement.targets if isinstance(target, ast.Name)
+            }
+            row_counts = {
+                target.id: (
+                    train_limit
+                    if (called_with_sampled_data and arguments
+                        and statement.value.args[0].id == arguments[0].arg)
+                    else local_limits.get("max_total")
+                    if statement.value.args[0].id in concatenated_names else None
+                )
+                for statement in ast.walk(function)
+                if isinstance(statement, ast.Assign)
+                and isinstance(statement.value, ast.Call)
+                and name(statement.value.func) == "len"
+                and len(statement.value.args) == 1
+                and isinstance(statement.value.args[0], ast.Name)
+                for target in statement.targets if isinstance(target, ast.Name)
+            }
+            defaults = {
+                argument.arg: default
+                for argument, default in zip(
+                    arguments[-len(function.args.defaults):],
+                    function.args.defaults,
+                    strict=False,
+                )
+            } if isinstance(function, ast.FunctionDef) and function.args.defaults else {}
+
+            def integer(node: ast.AST, bound_defaults: dict = defaults) -> int | None:
+                if isinstance(node, ast.Constant) and type(node.value) is int:
+                    return node.value
+                if isinstance(node, ast.Name):
+                    value = constants.get(node.id)
+                    return value if value is not None else (
+                        integer(bound_defaults[node.id], bound_defaults)
+                        if node.id in bound_defaults else None
+                    )
+                return None
+
+            for call in ast.walk(function):
+                if not (isinstance(call, ast.Call) and name(call.func) == "np.empty"
+                        and call.args and isinstance(call.args[0], (ast.Tuple, ast.List))):
+                    continue
+                shape = call.args[0].elts
+                if not (shape and isinstance(shape[0], ast.Name)
+                        and isinstance(row_counts.get(shape[0].id), int)
+                        and row_counts[shape[0].id] > 0):
+                    continue
+                dimensions = [integer(part) for part in shape[1:]]
+                dtype = next((item.value for item in call.keywords if item.arg == "dtype"), None)
+                if (not dimensions or any(value is None or value <= 0 for value in dimensions)
+                        or name(dtype) not in {"np.float16", "np.float32"}):
+                    continue
+                item_bytes = 2 if name(dtype) == "np.float16" else 4
+                row_limit = row_counts[shape[0].id]
+                estimated = row_limit * math.prod(dimensions) * item_bytes
+                if estimated > self.limit:
+                    return [{
+                        "code": "dense_cache_memory_risk",
+                        "line": call.lineno,
+                        "message": (
+                            f"Dense training cache can require about "
+                            f"{estimated / (1024**3):.2f} GiB for {row_limit} declared rows, "
+                            f"above the {self.limit / (1024**3):.2f}-GiB candidate limit; "
+                            "stream examples or use a bounded memory map"
+                        ),
+                    }]
+        return []
+
+    def _capped_split_cache_diagnostics(self, constants: dict[str, int]) -> list[dict]:
+        """Follow an explicit split-size cap into a called dense-cache helper."""
+        functions = {
+            node.name: node for node in getattr(self.tree, "body", [])
+            if isinstance(node, ast.FunctionDef)
+        }
+        for caller in functions.values():
+            size_caps: dict[str, int] = {}
+            for statement in ast.walk(caller):
+                if not (
+                    isinstance(statement, ast.Assign)
+                    and len(statement.targets) == 1
+                    and isinstance(statement.targets[0], ast.Name)
+                    and isinstance(statement.value, ast.Call)
+                    and name(statement.value.func) == "min"
+                    and any(
+                        isinstance(arg, ast.Call) and name(arg.func) == "len"
+                        for arg in statement.value.args
+                    )
+                ):
+                    continue
+                caps = [
+                    arg.value if isinstance(arg, ast.Constant) and type(arg.value) is int
+                    else constants.get(arg.id) if isinstance(arg, ast.Name) else None
+                    for arg in statement.value.args
+                ]
+                caps = [value for value in caps if type(value) is int and value > 0]
+                if caps:
+                    size_caps[statement.targets[0].id] = min(caps)
+            if not size_caps:
+                continue
+            split_rows: dict[str, int] = {}
+            for statement in ast.walk(caller):
+                if not (
+                    isinstance(statement, ast.Assign)
+                    and len(statement.targets) == 1
+                    and isinstance(statement.targets[0], (ast.Tuple, ast.List))
+                    and statement.targets[0].elts
+                    and isinstance(statement.targets[0].elts[0], ast.Name)
+                    and isinstance(statement.value, ast.Call)
+                    and name(statement.value.func) == "train_test_split"
+                ):
+                    continue
+                size = next(
+                    (keyword.value for keyword in statement.value.keywords
+                     if keyword.arg == "train_size"), None,
+                )
+                if isinstance(size, ast.Name) and size.id in size_caps:
+                    split_rows[statement.targets[0].elts[0].id] = size_caps[size.id]
+            if not split_rows:
+                continue
+            for call in ast.walk(caller):
+                if not (
+                    isinstance(call, ast.Call)
+                    and isinstance(call.func, ast.Name)
+                    and call.func.id in functions
+                    and call.args
+                ):
+                    continue
+                argument = call.args[0]
+                if (
+                    isinstance(argument, ast.Call)
+                    and isinstance(argument.func, ast.Attribute)
+                    and argument.func.attr == "tolist"
+                ):
+                    argument = argument.func.value
+                if isinstance(argument, ast.Subscript):
+                    argument = argument.value
+                if not isinstance(argument, ast.Name) or argument.id not in split_rows:
+                    continue
+                helper = functions[call.func.id]
+                if not helper.args.args:
+                    continue
+                input_name = helper.args.args[0].arg
+                row_names = {
+                    target.id
+                    for statement in ast.walk(helper)
+                    if isinstance(statement, ast.Assign)
+                    and isinstance(statement.value, ast.Call)
+                    and name(statement.value.func) == "len"
+                    and len(statement.value.args) == 1
+                    and isinstance(statement.value.args[0], ast.Name)
+                    and statement.value.args[0].id == input_name
+                    for target in statement.targets if isinstance(target, ast.Name)
+                }
+                for allocation in ast.walk(helper):
+                    if not (
+                        isinstance(allocation, ast.Call)
+                        and name(allocation.func) in {"np.empty", "np.zeros"}
+                        and allocation.args
+                        and isinstance(allocation.args[0], (ast.Tuple, ast.List))
+                    ):
+                        continue
+                    shape = allocation.args[0].elts
+                    if not (
+                        shape and isinstance(shape[0], ast.Name)
+                        and shape[0].id in row_names
+                    ):
+                        continue
+                    dimensions = [
+                        part.value if isinstance(part, ast.Constant)
+                        and type(part.value) is int else
+                        constants.get(part.id) if isinstance(part, ast.Name) else None
+                        for part in shape[1:]
+                    ]
+                    dtype = next(
+                        (keyword.value for keyword in allocation.keywords
+                         if keyword.arg == "dtype"), None,
+                    )
+                    if (
+                        not dimensions
+                        or any(type(value) is not int or value <= 0 for value in dimensions)
+                        or name(dtype) not in {"np.float16", "np.float32"}
+                    ):
+                        continue
+                    rows = split_rows[argument.id]
+                    estimated = rows * math.prod(dimensions) * (
+                        2 if name(dtype) == "np.float16" else 4
+                    )
+                    if estimated > self.limit:
+                        return [{
+                            "code": "dense_cache_memory_risk",
+                            "line": allocation.lineno,
+                            "message": (
+                                f"A split capped at {rows} rows can allocate about "
+                                f"{estimated / (1024**3):.2f} GiB in a dense array, "
+                                f"above the {self.limit / (1024**3):.2f}-GiB candidate limit; "
+                                "stream examples or use a bounded memory map"
+                            ),
+                        }]
+        return []
+
+    def _sampled_concat_split_cache_diagnostics(self) -> list[dict]:
+        """Bound a called dense helper fed by explicitly capped class samples."""
+        functions = {
+            node.name: node for node in getattr(self.tree, "body", [])
+            if isinstance(node, ast.FunctionDef)
+        }
+        main_guards = [
+            node for node in getattr(self.tree, "body", [])
+            if isinstance(node, ast.If)
+            and isinstance(node.test, ast.Compare)
+            and isinstance(node.test.left, ast.Name)
+            and node.test.left.id == "__name__"
+            and len(node.test.ops) == 1
+            and isinstance(node.test.ops[0], ast.Eq)
+            and len(node.test.comparators) == 1
+            and isinstance(node.test.comparators[0], ast.Constant)
+            and node.test.comparators[0].value == "__main__"
+        ]
+        shapes = {
+            target.id: tuple(part.value for part in statement.value.elts)
+            for statement in getattr(self.tree, "body", [])
+            if isinstance(statement, ast.Assign)
+            and isinstance(statement.value, ast.Tuple)
+            and statement.value.elts
+            and all(
+                isinstance(part, ast.Constant)
+                and type(part.value) is int and part.value > 0
+                for part in statement.value.elts
+            )
+            for target in statement.targets if isinstance(target, ast.Name)
+        }
+        for caller in (*functions.values(), *main_guards):
+            caps: dict[str, int] = {}
+            for statement in ast.walk(caller):
+                if not (
+                    isinstance(statement, ast.Assign)
+                    and len(statement.targets) == 1
+                    and isinstance(statement.targets[0], ast.Name)
+                    and isinstance(statement.value, ast.Call)
+                    and name(statement.value.func) == "min"
+                    and any(
+                        isinstance(arg, ast.Call) and name(arg.func) == "len"
+                        for arg in statement.value.args
+                    )
+                ):
+                    continue
+                integers = [
+                    arg.value for arg in statement.value.args
+                    if isinstance(arg, ast.Constant)
+                    and type(arg.value) is int and arg.value > 0
+                ]
+                if integers:
+                    caps[statement.targets[0].id] = min(integers)
+
+            sample_bounds: dict[str, int] = {}
+            for statement in ast.walk(caller):
+                if not (
+                    isinstance(statement, ast.Assign)
+                    and len(statement.targets) == 1
+                    and isinstance(statement.targets[0], ast.Name)
+                ):
+                    continue
+                expression = statement.value
+                while (
+                    isinstance(expression, ast.Call)
+                    and isinstance(expression.func, ast.Attribute)
+                    and expression.func.attr in {"sample", "reset_index"}
+                ):
+                    if expression.func.attr == "sample" and not any(
+                        keyword.arg == "frac"
+                        and isinstance(keyword.value, ast.Constant)
+                        and keyword.value.value == 1.0
+                        for keyword in expression.keywords
+                    ):
+                        break
+                    expression = expression.func.value
+                if not (
+                    isinstance(expression, ast.Call)
+                    and name(expression.func) == "pd.concat"
+                    and expression.args
+                    and isinstance(expression.args[0], (ast.List, ast.Tuple))
+                ):
+                    continue
+                bounds = []
+                for term in expression.args[0].elts:
+                    if not (
+                        isinstance(term, ast.Call)
+                        and isinstance(term.func, ast.Attribute)
+                        and term.func.attr == "sample"
+                    ):
+                        break
+                    size = next(
+                        (keyword.value for keyword in term.keywords
+                         if keyword.arg == "n"), None,
+                    )
+                    if not isinstance(size, ast.Name) or size.id not in caps:
+                        break
+                    bounds.append(caps[size.id])
+                else:
+                    if bounds:
+                        sample_bounds[statement.targets[0].id] = sum(bounds)
+
+            split_rows: dict[str, int] = {}
+            for statement in ast.walk(caller):
+                if not (
+                    isinstance(statement, ast.Assign)
+                    and len(statement.targets) == 1
+                    and isinstance(statement.targets[0], (ast.Tuple, ast.List))
+                    and statement.targets[0].elts
+                    and isinstance(statement.targets[0].elts[0], ast.Name)
+                    and isinstance(statement.value, ast.Call)
+                    and name(statement.value.func) == "train_test_split"
+                    and statement.value.args
+                    and isinstance(statement.value.args[0], ast.Name)
+                    and statement.value.args[0].id in sample_bounds
+                ):
+                    continue
+                fraction = next(
+                    (keyword.value for keyword in statement.value.keywords
+                     if keyword.arg == "test_size"), None,
+                )
+                if not (
+                    isinstance(fraction, ast.Constant)
+                    and type(fraction.value) in {float, int}
+                    and 0 < fraction.value < 1
+                ):
+                    continue
+                bound = sample_bounds[statement.value.args[0].id]
+                split_rows[statement.targets[0].elts[0].id] = (
+                    bound - math.ceil(bound * fraction.value)
+                )
+
+            for call in ast.walk(caller):
+                if not (
+                    isinstance(call, ast.Call)
+                    and isinstance(call.func, ast.Name)
+                    and call.func.id in functions
+                    and call.args
+                    and isinstance(call.args[0], ast.Name)
+                    and call.args[0].id in split_rows
+                ):
+                    continue
+                helper = functions[call.func.id]
+                if not helper.args.args:
+                    continue
+                argument = helper.args.args[0].arg
+                for allocation in ast.walk(helper):
+                    if not (
+                        isinstance(allocation, ast.Call)
+                        and name(allocation.func) in {"np.empty", "np.zeros"}
+                        and allocation.args
+                        and isinstance(allocation.args[0], ast.BinOp)
+                        and isinstance(allocation.args[0].op, ast.Add)
+                    ):
+                        continue
+                    shape = allocation.args[0]
+                    prefix = shape.left
+                    suffix = shape.right
+                    if not (
+                        isinstance(prefix, ast.Tuple)
+                        and len(prefix.elts) == 1
+                        and isinstance(prefix.elts[0], ast.Call)
+                        and name(prefix.elts[0].func) == "len"
+                        and len(prefix.elts[0].args) == 1
+                        and isinstance(prefix.elts[0].args[0], ast.Name)
+                        and prefix.elts[0].args[0].id == argument
+                        and isinstance(suffix, ast.Name)
+                        and suffix.id in shapes
+                    ):
+                        continue
+                    dtype = next(
+                        (keyword.value for keyword in allocation.keywords
+                         if keyword.arg == "dtype"), None,
+                    )
+                    if name(dtype) not in {"np.float16", "np.float32"}:
+                        continue
+                    rows = split_rows[call.args[0].id]
+                    estimated = rows * math.prod(shapes[suffix.id]) * (
+                        2 if name(dtype) == "np.float16" else 4
+                    )
+                    if estimated > self.limit:
+                        return [{
+                            "code": "dense_cache_memory_risk",
+                            "line": allocation.lineno,
+                            "message": (
+                                f"Explicitly capped class samples can feed up to {rows} "
+                                f"training rows into a dense array of about "
+                                f"{estimated / (1024**3):.2f} GiB, above the "
+                                f"{self.limit / (1024**3):.2f}-GiB candidate limit; "
+                                "stream examples or use a bounded memory map"
+                            ),
+                        }]
+        return []
+
+    def _lazy_dataset_cache_diagnostics(self, constants: dict[str, int]) -> list[dict]:
+        """Bound a fully iterated dataset's retained per-example NumPy arrays."""
+        functions = {
+            node.name: node for node in getattr(self.tree, "body", [])
+            if isinstance(node, ast.FunctionDef)
+        }
+        producers: dict[str, tuple[int, int]] = {}
+        for function in functions.values():
+            returns = [node for node in ast.walk(function) if isinstance(node, ast.Return)]
+            if len(returns) != 1:
+                continue
+            returned = returns[0].value
+            if not (
+                isinstance(returned, ast.Call)
+                and isinstance(returned.func, ast.Attribute)
+                and returned.func.attr == "astype"
+                and isinstance(returned.func.value, ast.Name)
+                and returned.args
+                and name(returned.args[0]) in {"np.float16", "np.float32"}
+            ):
+                continue
+            array_name = returned.func.value.id
+            for assignment in ast.walk(function):
+                if not (
+                    isinstance(assignment, ast.Assign)
+                    and any(isinstance(target, ast.Name) and target.id == array_name
+                            for target in assignment.targets)
+                    and isinstance(assignment.value, ast.Call)
+                    and isinstance(assignment.value.func, ast.Attribute)
+                    and assignment.value.func.attr == "max"
+                    and isinstance(assignment.value.func.value, ast.Call)
+                    and isinstance(assignment.value.func.value.func, ast.Attribute)
+                    and assignment.value.func.value.func.attr == "reshape"
+                ):
+                    continue
+                reshape = assignment.value.func.value
+                dimensions = [
+                    arg.value if isinstance(arg, ast.Constant) and type(arg.value) is int
+                    else None for arg in reshape.args
+                ]
+                axis = next(
+                    (keyword.value for keyword in assignment.value.keywords
+                     if keyword.arg == "axis"), None,
+                )
+                keepdims = next(
+                    (keyword.value for keyword in assignment.value.keywords
+                     if keyword.arg == "keepdims"), None,
+                )
+                if (
+                    not dimensions
+                    or any(type(value) is not int or value <= 0 for value in dimensions)
+                    or not isinstance(axis, (ast.Tuple, ast.List))
+                    or (keepdims is not None and not (
+                        isinstance(keepdims, ast.Constant) and keepdims.value is False
+                    ))
+                ):
+                    continue
+                axes = [
+                    item.value if isinstance(item, ast.Constant)
+                    and type(item.value) is int else None for item in axis.elts
+                ]
+                if (
+                    not axes or any(type(value) is not int or value < 0
+                                    or value >= len(dimensions) for value in axes)
+                    or len(set(axes)) != len(axes)
+                ):
+                    continue
+                retained_shape = [
+                    value for index, value in enumerate(dimensions) if index not in axes
+                ]
+                item_bytes = 2 if name(returned.args[0]) == "np.float16" else 4
+                producers[function.name] = math.prod(retained_shape) * item_bytes, assignment.lineno
+        if not producers:
+            return []
+        cached_classes: dict[str, tuple[int, int]] = {}
+        for klass in getattr(self.tree, "body", []):
+            if not isinstance(klass, ast.ClassDef):
+                continue
+            methods = {
+                node.name: node for node in klass.body if isinstance(node, ast.FunctionDef)
+            }
+            constructor = methods.get("__init__")
+            getitem = methods.get("__getitem__")
+            if constructor is None or getitem is None:
+                continue
+            has_retained_cache = any(
+                isinstance(node, ast.Assign)
+                and any(isinstance(target, ast.Attribute)
+                        and isinstance(target.value, ast.Name)
+                        and target.value.id == "self" and target.attr == "cache"
+                        for target in node.targets)
+                and isinstance(node.value, ast.BinOp)
+                and isinstance(node.value.op, ast.Mult)
+                and isinstance(node.value.left, ast.List)
+                and len(node.value.left.elts) == 1
+                and isinstance(node.value.left.elts[0], ast.Constant)
+                and node.value.left.elts[0].value is None
+                and isinstance(node.value.right, ast.Call)
+                and name(node.value.right.func) == "len"
+                for node in ast.walk(constructor)
+            )
+            if not has_retained_cache:
+                continue
+            for node in ast.walk(getitem):
+                if not (
+                    isinstance(node, ast.Assign)
+                    and any(isinstance(target, ast.Subscript)
+                            and isinstance(target.value, ast.Attribute)
+                            and isinstance(target.value.value, ast.Name)
+                            and target.value.value.id == "self"
+                            and target.value.attr == "cache"
+                            for target in node.targets)
+                    and isinstance(node.value, ast.Call)
+                    and isinstance(node.value.func, ast.Name)
+                    and node.value.func.id in producers
+                ):
+                    continue
+                cached_classes[klass.name] = producers[node.value.func.id]
+        if not cached_classes:
+            return []
+        for caller in functions.values():
+            split_sizes: dict[str, int] = {}
+            for statement in ast.walk(caller):
+                if not (
+                    isinstance(statement, ast.Assign)
+                    and len(statement.targets) == 1
+                    and isinstance(statement.targets[0], (ast.Tuple, ast.List))
+                    and statement.targets[0].elts
+                    and isinstance(statement.targets[0].elts[0], ast.Name)
+                    and isinstance(statement.value, ast.Call)
+                    and name(statement.value.func) == "train_test_split"
+                ):
+                    continue
+                size = next(
+                    (keyword.value for keyword in statement.value.keywords
+                     if keyword.arg == "train_size"), None,
+                )
+                rows = (
+                    size.value if isinstance(size, ast.Constant) and type(size.value) is int
+                    else constants.get(size.id) if isinstance(size, ast.Name) else None
+                )
+                if type(rows) is int and rows > 0:
+                    split_sizes[statement.targets[0].elts[0].id] = rows
+            for statement in ast.walk(caller):
+                if not (
+                    isinstance(statement, ast.Assign)
+                    and len(statement.targets) == 1
+                    and isinstance(statement.targets[0], ast.Name)
+                    and isinstance(statement.value, ast.Call)
+                    and name(statement.value.func) in cached_classes
+                    and statement.value.args
+                    and any(isinstance(node, ast.Name) and node.id in split_sizes
+                            for node in ast.walk(statement.value.args[0]))
+                ):
+                    continue
+                dataset_name = statement.targets[0].id
+                split_name = next(
+                    node.id for node in ast.walk(statement.value.args[0])
+                    if isinstance(node, ast.Name) and node.id in split_sizes
+                )
+                loaders = {
+                    target.id
+                    for node in ast.walk(caller)
+                    if isinstance(node, ast.Assign)
+                    and isinstance(node.value, ast.Call)
+                    and name(node.value.func) == "DataLoader"
+                    and node.value.args
+                    and isinstance(node.value.args[0], ast.Name)
+                    and node.value.args[0].id == dataset_name
+                    and not any(keyword.arg in {"sampler", "batch_sampler"}
+                                for keyword in node.value.keywords)
+                    for target in node.targets if isinstance(target, ast.Name)
+                }
+                if not any(
+                    isinstance(node, ast.For)
+                    and isinstance(node.iter, ast.Name)
+                    and node.iter.id in loaders
+                    and not any(isinstance(part, ast.Break) for part in ast.walk(node))
+                    for node in ast.walk(caller)
+                ):
+                    continue
+                bytes_per_item, line = cached_classes[name(statement.value.func)]
+                estimated = split_sizes[split_name] * bytes_per_item
+                if estimated > self.limit:
+                    return [{
+                        "code": "dense_cache_memory_risk",
+                        "line": line,
+                        "message": (
+                            f"A fully iterated {split_sizes[split_name]}-item dataset "
+                            f"can retain about {estimated / (1024**3):.2f} GiB of "
+                            f"preprocessed arrays, above the "
+                            f"{self.limit / (1024**3):.2f}-GiB candidate limit; "
+                            "bound or disable the per-example cache"
+                        ),
+                    }]
+        return []
+
+    def _list_stack_diagnostics(self, constants: dict[str, int]) -> list[dict]:
+        """Bound a sampled list that is stacked into a full dense NumPy array."""
+        max_train = constants.get("MAX_TRAIN")
+        if type(max_train) is not int or max_train <= 0:
+            return []
+        sampled = any(
+            isinstance(call, ast.Call)
+            and isinstance(call.func, ast.Attribute)
+            and call.func.attr == "sample"
+            and any(
+                keyword.arg == "n" and isinstance(keyword.value, ast.Name)
+                and keyword.value.id == "MAX_TRAIN"
+                for keyword in call.keywords
+            )
+            for call in ast.walk(self.tree)
+        )
+        loaded = any(
+            isinstance(call, ast.Call) and name(call.func) == "np.load"
+            for call in ast.walk(self.tree)
+        )
+        if not sampled or not loaded:
+            return []
+        functions = {
+            function.name: function
+            for function in getattr(self.tree, "body", [])
+            if isinstance(function, ast.FunctionDef)
+        }
+        for cache_function in functions.values():
+            if not any(
+                isinstance(call, ast.Call)
+                and isinstance(call.func, ast.Name)
+                and call.func.id == cache_function.name
+                for caller in functions.values() if caller is not cache_function
+                for call in ast.walk(caller)
+            ):
+                continue
+            stack_calls = [
+                call for call in ast.walk(cache_function)
+                if isinstance(call, ast.Call) and name(call.func) == "np.stack"
+                and call.args and isinstance(call.args[0], ast.Name)
+            ]
+            if not stack_calls:
+                continue
+            for stack_call in stack_calls:
+                list_name = stack_call.args[0].id
+                appended_arrays = {
+                    call.args[0].value.id
+                    for call in ast.walk(cache_function)
+                    if isinstance(call, ast.Call)
+                    and isinstance(call.func, ast.Attribute)
+                    and isinstance(call.func.value, ast.Name)
+                    and call.func.value.id == list_name
+                    and call.func.attr == "append"
+                    and call.args and isinstance(call.args[0], ast.Subscript)
+                    and isinstance(call.args[0].value, ast.Name)
+                }
+                if not appended_arrays:
+                    continue
+                called_producers = {
+                    call.func.id for call in ast.walk(cache_function)
+                    if isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+                    and call.func.id in functions
+                }
+                for producer_name in called_producers:
+                    producer = functions[producer_name]
+                    for statement in ast.walk(producer):
+                        if not (
+                            isinstance(statement, ast.Assign)
+                            and any(
+                                isinstance(target, ast.Name)
+                                and target.id in appended_arrays
+                                for target in statement.targets
+                            )
+                            and isinstance(statement.value, ast.Call)
+                            and name(statement.value.func) == "np.zeros"
+                            and statement.value.args
+                            and isinstance(statement.value.args[0], (ast.Tuple, ast.List))
+                        ):
+                            continue
+                        shape = statement.value.args[0].elts
+                        if not (
+                            len(shape) >= 2 and isinstance(shape[0], ast.Call)
+                            and name(shape[0].func) == "len"
+                        ):
+                            continue
+                        dimensions = [
+                            part.value if isinstance(part, ast.Constant)
+                            and type(part.value) is int else
+                            constants.get(part.id) if isinstance(part, ast.Name) else None
+                            for part in shape[1:]
+                        ]
+                        dtype = next(
+                            (item.value for item in statement.value.keywords
+                             if item.arg == "dtype"), None,
+                        )
+                        if (
+                            any(type(value) is not int or value <= 0 for value in dimensions)
+                            or name(dtype) not in {"np.float16", "np.float32"}
+                        ):
+                            continue
+                        item_bytes = 2 if name(dtype) == "np.float16" else 4
+                        estimated = max_train * math.prod(dimensions) * item_bytes
+                        if estimated > self.limit:
+                            return [{
+                                "code": "dense_cache_memory_risk",
+                                "line": stack_call.lineno,
+                                "message": (
+                                    f"Stacking {max_train} cached samples can require about "
+                                    f"{estimated / (1024**3):.2f} GiB for the final dense array, "
+                                    f"above the {self.limit / (1024**3):.2f}-GiB candidate limit; "
+                                    "stream examples or use a bounded memory map"
+                                ),
+                            }]
         return []
 
 
@@ -2522,13 +3361,15 @@ class SourcePredictionTargetChecker:
 
 
 class SourceImportChecker:
-    """Check unconditional imports in the interpreter that will run the candidate."""
+    """Check unconditional imports only against a supplied candidate-runtime inventory."""
 
     def __init__(self, tree: ast.AST, available_modules: set[str] | None = None):
         self.tree = tree
         self.available_modules = available_modules
 
     def diagnostics(self) -> list[dict]:
+        if self.available_modules is None:
+            return []  # The checker's own interpreter is not candidate-runtime evidence.
         diagnostics = []
         checked = set()
         for statement in getattr(self.tree, "body", []):
@@ -2543,13 +3384,7 @@ class SourceImportChecker:
                 if root in checked:
                     continue
                 checked.add(root)
-                if self.available_modules is not None:
-                    available = root in self.available_modules
-                else:
-                    try:
-                        available = importlib.util.find_spec(root) is not None
-                    except (ImportError, ValueError, AttributeError):
-                        available = False
+                available = root in self.available_modules
                 if not available:
                     diagnostics.append({
                         "code": "unavailable_import",
@@ -2715,6 +3550,41 @@ class SourceLibraryApiChecker:
         return list(dict.fromkeys(models))
 
     def diagnostics(self) -> list[dict]:
+        transforms_aliases = {
+            alias.asname
+            for statement in getattr(self.tree, "body", [])
+            if isinstance(statement, ast.Import)
+            for alias in statement.names
+            if alias.name == "torchvision.transforms" and alias.asname
+        } | {
+            alias.asname or alias.name
+            for statement in getattr(self.tree, "body", [])
+            if isinstance(statement, ast.ImportFrom)
+            and statement.module == "torchvision"
+            for alias in statement.names
+            if alias.name == "transforms"
+        }
+        rebound = {
+            node.id for node in ast.walk(self.tree)
+            if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del))
+        } | {
+            node.arg for node in ast.walk(self.tree) if isinstance(node, ast.arg)
+        } | {
+            node.name for node in ast.walk(self.tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        } | {
+            alias.asname or alias.name.split(".")[0]
+            for node in ast.walk(self.tree)
+            if isinstance(node, (ast.Import, ast.ImportFrom))
+            for alias in node.names
+            if node not in getattr(self.tree, "body", []) or (
+                isinstance(node, ast.Import) and alias.name != "torchvision.transforms"
+            ) or (
+                isinstance(node, ast.ImportFrom)
+                and (node.module != "torchvision" or alias.name != "transforms")
+            )
+        }
+        transforms_aliases -= rebound
         timm_erasing_names = {
             alias.asname or alias.name
             for statement in getattr(self.tree, "body", [])
@@ -2738,6 +3608,22 @@ class SourceLibraryApiChecker:
             and call.func.id in timm_erasing_names
             and any(keyword.arg == "p" for keyword in call.keywords)
         ]
+        diagnostics.extend(
+            {
+                "code": "torchvision_transforms_missing_flip",
+                "line": call.lineno,
+                "message": (
+                    "torchvision.transforms has no flip(); use torch.flip() or "
+                    "torchvision.transforms.functional.hflip()/vflip()"
+                ),
+            }
+            for call in ast.walk(self.tree)
+            if isinstance(call, ast.Call)
+            and isinstance(call.func, ast.Attribute)
+            and isinstance(call.func.value, ast.Name)
+            and call.func.value.id in transforms_aliases
+            and call.func.attr == "flip"
+        )
         model_names = self._timm_model_names()
         if model_names:
             try:
@@ -2917,11 +3803,2430 @@ class SourceCachedMetadataChecker:
         return diagnostics
 
 
+def _possible_image_cache_warnings(
+    tree: ast.AST, bindings: SourceResourceChecker,
+    candidate_memory_limit_bytes: int | None,
+) -> list[dict]:
+    """Flag unbounded image preload patterns without assuming dataset cardinality."""
+    warnings = []
+    imports = {alias.asname or alias.name for statement in getattr(tree, "body", [])
+               if isinstance(statement, ast.Import) for alias in statement.names}
+    for function in (node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)):
+        initialized = {node.targets[0].id for node in function.body
+                       if isinstance(node, ast.Assign) and len(node.targets) == 1
+                       and isinstance(node.targets[0], ast.Name)
+                       and isinstance(node.value, ast.List) and not node.value.elts}
+        stacked = {node.args[0].id: node for node in ast.walk(function)
+                   if isinstance(node, ast.Call) and (("np" in imports and name(node.func) == "np.stack")
+                                                      or ("torch" in imports and name(node.func) == "torch.stack"))
+                   and node.args and isinstance(node.args[0], ast.Name) and node.args[0].id in initialized}
+        for loop in (node for node in ast.walk(function) if isinstance(node, ast.For)):
+            iterator = loop.iter
+            if (isinstance(iterator, ast.Call) and name(iterator.func) == "range"
+                    and all(isinstance(arg, ast.Constant) and type(arg.value) is int for arg in iterator.args)):
+                continue
+            for call in (node for node in ast.walk(loop) if isinstance(node, ast.Call)):
+                if not (isinstance(call.func, ast.Attribute) and call.func.attr == "append"
+                        and isinstance(call.func.value, ast.Name) and call.func.value.id in stacked
+                        and len(call.args) == 1 and isinstance(call.args[0], ast.Call)
+                        and any(isinstance(part, ast.Call) and "image" in (name(part.func) or "").lower()
+                                or isinstance(part, ast.Name) and "image" in part.id.lower()
+                                for part in ast.walk(call.args[0]))):
+                    continue
+                warnings.append({"code": "possible_image_list_stack_memory", "line": stacked[call.func.value.id].lineno,
+                                 "message": "Image list followed by stack can temporarily retain both copies; verify dataset size and memory limit or stream images."})
+                stacked.pop(call.func.value.id)
+    if "torch" in imports:
+        seen_allocations: set[int] = set()
+        for scope in [tree, *(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef))]:
+            length_names = {
+                target.id for assignment in ast.walk(scope)
+                if isinstance(assignment, ast.Assign)
+                and isinstance(assignment.value, ast.Call)
+                and name(assignment.value.func) == "len"
+                and len(assignment.value.args) == 1
+                for target in assignment.targets if isinstance(target, ast.Name)
+            } if isinstance(scope, ast.FunctionDef) else set()
+            for node in ast.walk(scope):
+                if not (isinstance(node, ast.Call) and id(node) not in seen_allocations
+                        and name(node.func) in {"torch.empty", "torch.zeros"} and node.args):
+                    continue
+                dimensions = (node.args[0].elts if len(node.args) == 1
+                              and isinstance(node.args[0], (ast.List, ast.Tuple)) else node.args)
+                if len(dimensions) != 4:
+                    continue
+                count = dimensions[0]
+                dataset_length = (isinstance(count, ast.Name) and count.id in length_names
+                                  or isinstance(count, ast.Call) and name(count.func) == "len"
+                                  and len(count.args) == 1 and not count.keywords)
+                if not (dataset_length and any(isinstance(dim, ast.Constant) and dim.value == 3
+                                               for dim in dimensions[1:])):
+                    continue
+                seen_allocations.add(id(node))
+                warnings.append({"code": "possible_dataset_image_tensor_memory", "line": node.lineno,
+                                 "message": "Dataset-sized image tensor can exceed the candidate memory limit; verify image count, dimensions, dtype, and other live allocations."})
+    if "np" in imports:
+        dtype_bytes = {"np.uint8": 1, "np.float16": 2, "np.float32": 4, "np.float64": 8}
+        scopes = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)]
+        scopes += [node for node in getattr(tree, "body", [])
+                   if isinstance(node, ast.If) and isinstance(node.test, ast.Compare)
+                   and isinstance(node.test.left, ast.Name) and node.test.left.id == "__name__"
+                   and any(isinstance(item, ast.Constant) and item.value == "__main__"
+                           for item in node.test.comparators)]
+        for function in scopes:
+            length_names = {
+                target.id for assignment in ast.walk(function)
+                if isinstance(assignment, ast.Assign)
+                and isinstance(assignment.value, ast.Call)
+                and name(assignment.value.func) == "len"
+                and len(assignment.value.args) == 1
+                for target in assignment.targets if isinstance(target, ast.Name)
+            }
+            for allocation in (node for node in ast.walk(function) if isinstance(node, ast.Call)):
+                if not (name(allocation.func) in {"np.zeros", "np.empty"}
+                        and allocation.args and isinstance(allocation.args[0], (ast.Tuple, ast.List))):
+                    continue
+                dims = allocation.args[0].elts
+                if len(dims) != 4:
+                    continue
+                dataset_length = (isinstance(dims[0], ast.Name) and dims[0].id in length_names
+                                  or isinstance(dims[0], ast.Call) and name(dims[0].func) == "len"
+                                  and len(dims[0].args) == 1 and not dims[0].keywords)
+                if not (dataset_length
+                        and any(isinstance(dim, ast.Constant) and dim.value == 3 for dim in dims[1:])):
+                    continue
+                warning = {
+                    "code": "possible_dataset_image_tensor_memory",
+                    "line": allocation.lineno,
+                    "message": (
+                        "Dataset-sized image array can exceed the candidate memory limit; "
+                        "verify image count, dimensions, dtype, and other live allocations."
+                    ),
+                }
+                if candidate_memory_limit_bytes is not None and candidate_memory_limit_bytes > 0:
+                    defaults = {}
+                    if isinstance(function, ast.FunctionDef):
+                        positional = function.args.posonlyargs + function.args.args
+                        defaults = {
+                            argument.arg: value
+                            for argument, value in zip(
+                                positional[-len(function.args.defaults):],
+                                function.args.defaults,
+                            )
+                        } if function.args.defaults else {}
+
+                    def fixed_dimension(dim: ast.AST) -> int | None:
+                        value = bindings._integer(dim, allocation)
+                        if value is None and isinstance(dim, ast.Name) and dim.id in defaults:
+                            value = bindings._integer(defaults[dim.id], allocation)
+                        return value
+
+                    fixed = [fixed_dimension(dim) for dim in dims[1:]]
+                    dtype = next((item.value for item in allocation.keywords
+                                  if item.arg == "dtype"), None)
+                    width = dtype_bytes.get(name(dtype)) if dtype is not None else None
+                    if (width is not None and all(value is not None and value > 0
+                                                  for value in fixed)):
+                        per_image = math.prod(fixed) * width
+                        half_limit_count = math.ceil(
+                            candidate_memory_limit_bytes / (2 * per_image)
+                        )
+                        warning.update({
+                            "bytes_per_image": per_image,
+                            "examples_using_half_ram": half_limit_count,
+                            "message": (
+                                f"Each cached image costs {per_image:,} bytes; "
+                                f"{half_limit_count:,} images consume at least half of the "
+                                f"{candidate_memory_limit_bytes // (1024 * 1024)} MiB "
+                                "candidate RAM limit before model, framework, and temporary "
+                                "allocations. Verify image count or stream images."
+                            ),
+                        })
+                warnings.append(warning)
+    caching_classes = set()
+    for klass in (node for node in ast.walk(tree) if isinstance(node, ast.ClassDef)):
+        has_cache_slot = any(
+            isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name)
+                    and target.value.id == "self" and target.attr == "cache" for target in node.targets)
+            and any(isinstance(part, ast.Call) and name(part.func) == "len"
+                    for part in ast.walk(node.value))
+            for node in ast.walk(klass)
+        )
+        has_image_load = any(isinstance(node, ast.Call) and name(node.func) == "Image.open"
+                             for node in ast.walk(klass))
+        if has_cache_slot and has_image_load:
+            caching_classes.add(klass.name)
+    for call in (node for node in ast.walk(tree) if isinstance(node, ast.Call)):
+        if name(call.func) not in caching_classes or not any(
+            keyword.arg == "cache_images" and isinstance(keyword.value, ast.Constant)
+            and keyword.value.value is True for keyword in call.keywords
+        ):
+            continue
+        warnings.append({
+            "code": "possible_dataset_image_cache_memory",
+            "line": call.lineno,
+            "message": (
+                "This image dataset enables a per-row decoded-image cache; a full split can "
+                "exceed candidate RAM, especially alongside validation and model allocations. "
+                "Estimate image count and size or disable the cache."
+            ),
+        })
+    return warnings[:32]
+
+
+def _dynamic_dense_cache_warnings(tree: ast.AST, limit: int | None) -> list[dict]:
+    """Describe known per-example allocation costs without guessing dataset size."""
+    warnings = []
+    dtype_bytes = {"np.uint8": 1, "np.float16": 2, "np.float32": 4, "np.float64": 8}
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Call) and name(node.func) in {"np.empty", "np.zeros"}
+                and node.args and isinstance(node.args[0], (ast.Tuple, ast.List))):
+            continue
+        dimensions = node.args[0].elts
+        if len(dimensions) < 2:
+            continue
+        count = dimensions[0]
+        if not (isinstance(count, ast.Call) and name(count.func) == "len"
+                and len(count.args) == 1 and not count.keywords):
+            continue
+        fixed = dimensions[1:]
+        if not all(isinstance(dim, ast.Constant) and type(dim.value) is int and dim.value > 0
+                   for dim in fixed):
+            continue
+        dtype = next((item.value for item in node.keywords if item.arg == "dtype"), None)
+        width = dtype_bytes.get(name(dtype)) if dtype is not None else None
+        if width is None:
+            continue
+        per_example = math.prod(dim.value for dim in fixed) * width
+        if per_example < 64 * 1024:
+            continue
+        threshold = limit // per_example + 1 if limit is not None else None
+        detail = (f"; more than {threshold - 1} examples exceed the configured limit"
+                  if threshold is not None else "; dataset size and memory limit are unknown")
+        warnings.append({
+            "code": "possible_unbounded_dense_cache", "line": node.lineno,
+            "bytes_per_example": per_example, "examples_exceeding_limit": threshold,
+            "message": f"Dataset-sized dense array costs {per_example} bytes per example{detail}; verify cardinality or stream data",
+        })
+        if len(warnings) >= 16:
+            break
+    return warnings
+
+
+def _possible_capped_image_cache_ram_warnings(
+    tree: ast.AST, bindings: SourceResourceChecker,
+    candidate_memory_limit_bytes: int | None,
+) -> list[dict]:
+    """Estimate image arrays capped by a literal min(count, dataset length)."""
+    if candidate_memory_limit_bytes is None or candidate_memory_limit_bytes <= 0:
+        return []
+    dtype_width = {"np.uint8": 1, "np.float16": 2, "np.float32": 4}
+
+    def upper_count(value: ast.AST, context: ast.AST) -> int | None:
+        count = bindings._integer(value, context)
+        if count is not None:
+            return count
+        if isinstance(value, ast.Name):
+            value = bindings._binding(value.id, context)
+        if isinstance(value, ast.Call) and name(value.func) == "min":
+            known = [bindings._integer(arg, context) for arg in value.args]
+            known = [number for number in known if number is not None]
+            return min(known) if known else None
+        return None
+
+    warnings = []
+    for call in (node for node in ast.walk(tree) if isinstance(node, ast.Call)):
+        if name(call.func) not in {"np.empty", "np.zeros"} or not call.args:
+            continue
+        shape = call.args[0]
+        if not isinstance(shape, (ast.Tuple, ast.List)) or len(shape.elts) != 4:
+            continue
+        count = upper_count(shape.elts[0], call)
+        sides = [bindings._integer(dim, call) for dim in shape.elts[1:]]
+        if (count is None or count <= 0 or any(side is None or side <= 0 for side in sides)
+                or 3 not in sides):
+            continue
+        dtype = next((item.value for item in call.keywords if item.arg == "dtype"), None)
+        width = dtype_width.get(name(dtype))
+        if width is None:
+            continue
+        estimated = count * math.prod(sides) * width
+        if estimated * 2 < candidate_memory_limit_bytes:
+            continue
+        warnings.append({
+            "code": "possible_capped_image_cache_ram_oom",
+            "line": call.lineno,
+            "message": (
+                f"This image array can allocate up to {estimated // (1024 * 1024)} "
+                f"MiB within a {candidate_memory_limit_bytes // (1024 * 1024)} MiB "
+                "RAM cgroup, before image decoding, model, and framework memory. "
+                "Reduce the cap or stream images. This is a risk advisory because "
+                "the actual dataset count may be smaller."
+            ),
+        })
+    return warnings[:16]
+
+
+def _possible_loader_unpack_warnings(tree: ast.AST) -> list[dict]:
+    """Warn when an identifiable dataset/loader flows to incompatible unpacking."""
+    class_arities = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ClassDef):
+            continue
+        getitem = next((x for x in node.body if isinstance(x, ast.FunctionDef) and x.name == "__getitem__"), None)
+        init = next((x for x in node.body if isinstance(x, ast.FunctionDef) and x.name == "__init__"), None)
+        if getitem is None or init is None:
+            continue
+        params = [x.arg for x in init.args.args][1:]
+        if "targets" not in params:
+            continue
+        arities = {len(x.value.elts) for x in ast.walk(getitem)
+                   if isinstance(x, ast.Return) and isinstance(x.value, (ast.Tuple, ast.List))
+                   and not any(isinstance(e, ast.Starred) for e in x.value.elts)}
+        none_branches = [x for x in getitem.body if isinstance(x, ast.If)
+                         and isinstance(x.test, ast.Compare) and len(x.test.ops) == 1
+                         and isinstance(x.test.ops[0], ast.Is)
+                         and isinstance(x.test.left, ast.Attribute) and x.test.left.attr == "targets"
+                         and isinstance(x.test.left.value, ast.Name) and x.test.left.value.id == "self"
+                         and len(x.test.comparators) == 1 and isinstance(x.test.comparators[0], ast.Constant)
+                         and x.test.comparators[0].value is None]
+        if len(arities) == 2 and len(none_branches) == 1:
+            branch_arities = {len(r.value.elts) for r in ast.walk(none_branches[0])
+                              if isinstance(r, ast.Return) and isinstance(r.value, (ast.Tuple, ast.List))}
+            remaining = arities - branch_arities
+            if len(remaining) == 1:
+                class_arities[node.name] = (params.index("targets"), remaining)
+    warnings = []
+    for scope in (x for x in ast.walk(tree) if isinstance(x, (ast.FunctionDef, ast.AsyncFunctionDef))):
+        assignments = {}
+        for node in ast.walk(scope):
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                assignments.setdefault(node.targets[0].id, []).append(node.value)
+        datasets = {}
+        for name, values in assignments.items():
+            if len(values) != 1 or not isinstance(values[0], ast.Call) or not isinstance(values[0].func, ast.Name):
+                continue
+            call = values[0]
+            info = class_arities.get(call.func.id)
+            if info is None:
+                continue
+            index, arities = info
+            target = call.args[index] if len(call.args) > index else next((k.value for k in call.keywords if k.arg == "targets"), None)
+            if target is not None and not (isinstance(target, ast.Constant) and target.value is None):
+                datasets[name] = arities
+        loaders = {}
+        for name, values in assignments.items():
+            if len(values) != 1 or not isinstance(values[0], ast.Call):
+                continue
+            call = values[0]
+            if (isinstance(call.func, ast.Name) and call.func.id == "DataLoader" and call.args
+                    and isinstance(call.args[0], ast.Name) and call.args[0].id in datasets):
+                loaders[name] = datasets[call.args[0].id]
+        functions = {x.name: x for x in scope.body if isinstance(x, ast.FunctionDef)}
+        for call in (x for x in ast.walk(scope) if isinstance(x, ast.Call) and isinstance(x.func, ast.Name)):
+            function = functions.get(call.func.id)
+            if function is None or not call.args or not isinstance(call.args[0], ast.Name) or not function.args.args:
+                continue
+            arities = loaders.get(call.args[0].id)
+            if arities is None:
+                continue
+            parameter = function.args.args[0].arg
+            for loop in (x for x in ast.walk(function) if isinstance(x, (ast.For, ast.AsyncFor))):
+                if (not isinstance(loop.iter, ast.Name) or loop.iter.id != parameter
+                        or not isinstance(loop.target, (ast.Tuple, ast.List))
+                        or any(isinstance(x, ast.Starred) for x in loop.target.elts)):
+                    continue
+                count = len(loop.target.elts)
+                if any(arity != count for arity in arities):
+                    warnings.append({"code": "possible_loader_unpack_mismatch", "line": loop.lineno,
+                                     "name": call.args[0].id,
+                                     "message": f"Loader may yield {sorted(arities)} items but loop unpacks {count}; verify dataset branches and collate behavior."})
+    return warnings[:32]
+
+
+def _possible_unbound_config_warnings(tree: ast.AST) -> list[dict]:
+    """Flag potentially unbound uppercase names without rejecting the candidate."""
+    nodes = list(ast.walk(tree))
+    if any(
+        isinstance(node, ast.ImportFrom) and any(alias.name == "*" for alias in node.names)
+        or isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+        and node.func.id == "exec"
+        for node in nodes
+    ):
+        return []
+
+    bound = set(BUILTINS)
+    bound.update(
+        node.id for node in nodes
+        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del))
+    )
+    bound.update(node.arg for node in nodes if isinstance(node, ast.arg))
+    bound.update(
+        node.name for node in nodes
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+    )
+    for node in nodes:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            bound.update(alias.asname or alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            bound.add(node.name)
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            bound.update(node.names)
+        elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
+            bound.add(node.name)
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            bound.add(node.rest)
+        elif (
+            isinstance(node, ast.Subscript) and isinstance(node.ctx, (ast.Store, ast.Del))
+            and isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name)
+            and node.value.func.id in {"globals", "locals"} and not node.value.args
+        ):
+            if not isinstance(node.slice, ast.Constant) or not isinstance(node.slice.value, str):
+                return []
+            bound.add(node.slice.value)
+        elif (
+            isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "update" and isinstance(node.func.value, ast.Call)
+            and isinstance(node.func.value.func, ast.Name)
+            and node.func.value.func.id in {"globals", "locals"}
+        ):
+            return []
+
+    first_load: dict[str, int] = {}
+    for node in nodes:
+        if (isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
+                and len(node.id) > 1 and node.id.isupper() and node.id not in bound):
+            first_load[node.id] = min(node.lineno, first_load.get(node.id, node.lineno))
+    return [
+        {
+            "code": "possible_unbound_config", "name": symbol, "line": line,
+            "message": f"{symbol} may be undefined if this code path executes",
+        }
+        for symbol, line in sorted(first_load.items(), key=lambda item: (item[1], item[0]))[:32]
+    ]
+
+
+def _possible_missing_submission_writer_warnings(tree: ast.AST) -> list[dict]:
+    """Flag a direct submission-writer call with no visible binding.
+
+    This is advisory because scripts can install names dynamically. An observed
+    Cassava candidate trained four epochs before this exact missing function
+    raised NameError during final submission.
+    """
+    nodes = list(ast.walk(tree))
+    if any(
+        isinstance(node, ast.ImportFrom) and any(alias.name == "*" for alias in node.names)
+        or isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+        and node.func.id == "exec"
+        for node in nodes
+    ):
+        return []
+    bound = set(BUILTINS)
+    bound.update(node.id for node in nodes
+                 if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)))
+    bound.update(node.arg for node in nodes if isinstance(node, ast.arg))
+    bound.update(node.name for node in nodes
+                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)))
+    for node in nodes:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            bound.update(alias.asname or alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            bound.update(node.names)
+        elif (isinstance(node, ast.Subscript) and isinstance(node.ctx, (ast.Store, ast.Del))
+              and isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name)
+              and node.value.func.id in {"globals", "locals"} and not node.value.args):
+            if not isinstance(node.slice, ast.Constant) or not isinstance(node.slice.value, str):
+                return []
+            bound.add(node.slice.value)
+    if "write_submission" in bound:
+        return []
+    return [{
+        "code": "possible_missing_submission_writer", "name": "write_submission",
+        "line": node.lineno,
+        "message": "write_submission is called but has no visible definition or import; "
+                   "an observed training candidate failed with NameError at final submission",
+    } for node in nodes if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+      and node.func.id == "write_submission"][:8]
+
+
+def _possible_module_name_typo_warnings(tree: ast.AST) -> list[dict]:
+    """Flag a narrow module-level use-before-binding with an underscore twin."""
+    if not isinstance(tree, ast.Module):
+        return []
+
+    class ModuleNames(ast.NodeVisitor):
+        def __init__(self) -> None:
+            self.loads: dict[str, int] = {}
+            self.bindings: dict[str, int] = {}
+            self.dynamic = False
+
+        def visit_Name(self, node: ast.Name) -> None:
+            target = self.loads if isinstance(node.ctx, ast.Load) else self.bindings
+            target[node.id] = min(node.lineno, target.get(node.id, node.lineno))
+
+        def visit_Import(self, node: ast.Import) -> None:
+            for alias in node.names:
+                name = alias.asname or alias.name.split(".")[0]
+                self.bindings[name] = min(node.lineno, self.bindings.get(name, node.lineno))
+
+        def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+            if any(alias.name == "*" for alias in node.names):
+                self.dynamic = True
+            else:
+                for alias in node.names:
+                    name = alias.asname or alias.name
+                    self.bindings[name] = min(node.lineno, self.bindings.get(name, node.lineno))
+
+        def visit_Call(self, node: ast.Call) -> None:
+            if isinstance(node.func, ast.Name) and node.func.id in {"exec", "globals", "locals"}:
+                self.dynamic = True
+            self.generic_visit(node)
+
+        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+            self.bindings[node.name] = min(node.lineno, self.bindings.get(node.name, node.lineno))
+
+        visit_AsyncFunctionDef = visit_FunctionDef
+
+        def visit_ClassDef(self, node: ast.ClassDef) -> None:
+            self.bindings[node.name] = min(node.lineno, self.bindings.get(node.name, node.lineno))
+
+        def visit_Lambda(self, node: ast.Lambda) -> None:
+            pass
+
+        def visit_ListComp(self, node: ast.ListComp) -> None:
+            pass
+
+        visit_SetComp = visit_ListComp
+        visit_DictComp = visit_ListComp
+        visit_GeneratorExp = visit_ListComp
+
+    visitor = ModuleNames()
+    visitor.visit(tree)
+    if visitor.dynamic:
+        return []
+    warnings = []
+    for name, line in sorted(visitor.loads.items(), key=lambda item: (item[1], item[0])):
+        twin = name[1:] if name.startswith("_") else f"_{name}"
+        if (name not in BUILTINS and twin and visitor.bindings.get(twin, line) < line
+                and visitor.bindings.get(name, line + 1) > line):
+            warnings.append({
+                "code": "possible_unbound_name_typo", "name": name, "line": line,
+                "message": f"{name} may be undefined; {twin} was bound earlier",
+            })
+    return warnings[:32]
+
+
+def _possible_cross_fold_index_warnings(tree: ast.AST) -> list[dict]:
+    """Warn when one split's parent indices are applied to the other subset."""
+    warnings = []
+    for loop in (node for node in ast.walk(tree) if isinstance(node, ast.For)):
+        if not any(isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                   and node.func.attr == "split" for node in ast.walk(loop.iter)):
+            continue
+        pairs = [node for node in ast.walk(loop.target)
+                 if isinstance(node, (ast.Tuple, ast.List)) and len(node.elts) == 2
+                 and all(isinstance(item, ast.Name) for item in node.elts)]
+        for pair in pairs:
+            first, second = (item.id for item in pair.elts)
+            if first == second:
+                continue
+            for statement in loop.body:
+                if not (isinstance(statement, ast.Assign) and len(statement.targets) == 1
+                        and isinstance(statement.targets[0], ast.Name)):
+                    continue
+                subset = statement.targets[0].id
+                for index in ast.walk(statement.value):
+                    if not (isinstance(index, ast.Subscript) and isinstance(index.value, ast.Attribute)
+                            and index.value.attr == "iloc" and isinstance(index.value.value, ast.Name)
+                            and isinstance(index.slice, ast.Name) and index.slice.id in {first, second}):
+                        continue
+                    other = second if index.slice.id == first else first
+                    for use in ast.walk(loop):
+                        if (isinstance(use, ast.Subscript) and isinstance(use.value, ast.Attribute)
+                                and use.value.attr == "iloc" and isinstance(use.value.value, ast.Name)
+                                and use.value.value.id == subset and isinstance(use.slice, ast.Name)
+                                and use.slice.id == other and use.lineno > statement.lineno):
+                            warnings.append({"code": "possible_cross_fold_index", "line": use.lineno,
+                                             "message": f"{subset} is a split subset but is indexed using {other} from the other split; verify index origin."})
+    return sorted(warnings, key=lambda warning: warning["line"])[:32]
+
+
+def _possible_call_arity_warnings(tree: ast.AST) -> list[dict]:
+    """Flag obvious argument mismatches for stable top-level functions."""
+    if not isinstance(tree, ast.Module):
+        return []
+    nodes = list(ast.walk(tree))
+    parents = {child: node for node in nodes for child in ast.iter_child_nodes(node)}
+
+    def dynamic_namespace(node: ast.AST) -> bool:
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+            return False
+        if node.func.id in {"exec", "locals"}:
+            return True
+        if node.func.id != "globals":
+            return False
+        parent = parents.get(node)
+        return not (
+            isinstance(parent, ast.Compare)
+            and len(parent.ops) == 1 and isinstance(parent.ops[0], (ast.In, ast.NotIn))
+            and len(parent.comparators) == 1 and parent.comparators[0] is node
+        )
+
+    if any(
+        isinstance(node, ast.ImportFrom) and any(alias.name == "*" for alias in node.names)
+        or dynamic_namespace(node)
+        for node in nodes
+    ):
+        return []
+    definitions: dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]] = {}
+    for statement in tree.body:
+        if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            definitions.setdefault(statement.name, []).append(statement)
+    shadowed = {
+        node.id for node in nodes
+        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del))
+    }
+    shadowed.update(
+        node.name for node in nodes
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        and node not in tree.body
+    )
+    shadowed.update(node.arg for node in nodes if isinstance(node, ast.arg))
+    for node in nodes:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            shadowed.update(alias.asname or alias.name.split(".")[0] for alias in node.names)
+    limits = {
+        name: len(defs[0].args.posonlyargs) + len(defs[0].args.args)
+        for name, defs in definitions.items()
+        if len(defs) == 1 and not defs[0].decorator_list
+        and defs[0].args.vararg is None and name not in shadowed
+    }
+    warnings = []
+    for node in nodes:
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id in limits and not any(isinstance(arg, ast.Starred) for arg in node.args)
+                and len(node.args) > limits[node.func.id]):
+            name = node.func.id
+            warnings.append({
+                "code": "possible_call_arity_mismatch", "name": name, "line": node.lineno,
+                "message": f"{name} accepts at most {limits[name]} positional arguments but receives {len(node.args)}",
+            })
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id in limits and not any(isinstance(arg, ast.Starred) for arg in node.args)
+                and not any(keyword.arg is None for keyword in node.keywords)):
+            continue
+        name = node.func.id
+        args = definitions[name][0].args
+        positional = args.posonlyargs + args.args
+        required = positional[:len(positional) - len(args.defaults)]
+        keywords = {keyword.arg for keyword in node.keywords}
+        missing = [argument.arg for index, argument in enumerate(required)
+                   if index >= len(node.args)
+                   and (index < len(args.posonlyargs) or argument.arg not in keywords)]
+        missing += [argument.arg for argument, default in zip(args.kwonlyargs, args.kw_defaults)
+                    if default is None and argument.arg not in keywords]
+        if missing:
+            warnings.append({
+                "code": "possible_call_arity_mismatch", "name": name, "line": node.lineno,
+                "message": f"{name} call may omit required arguments: {', '.join(missing)}",
+            })
+    return sorted(warnings, key=lambda warning: (warning["line"], warning["name"]))[:32]
+
+
+def _possible_filename_float_warnings(tree: ast.AST) -> list[dict]:
+    """Warn when a final greedy decimal capture may include a filename's extension dot."""
+    warnings = []
+    for function in ast.walk(tree):
+        if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        nodes = list(ast.walk(function))
+        for assignment in nodes:
+            if (not isinstance(assignment, ast.Assign) or len(assignment.targets) != 1
+                    or not isinstance(assignment.targets[0], ast.Name)
+                    or not isinstance(assignment.value, ast.Call)):
+                continue
+            call = assignment.value
+            if (name(call.func) not in {"re.search", "re.match"} or len(call.args) < 2
+                    or not isinstance(call.args[0], ast.Constant)
+                    or not isinstance(call.args[0].value, str)
+                    or not isinstance(call.args[1], ast.Call)
+                    or name(call.args[1].func) != "os.path.basename"):
+                continue
+            pattern = call.args[0].value
+            if (not pattern.endswith((r"([\d.]+)", r"([0-9.]+)"))
+                    or "(?" in pattern or r"\(" in pattern):
+                continue
+            last_group = pattern.count("(")
+            match_name = assignment.targets[0].id
+            stores = sum(
+                isinstance(node, ast.Name) and node.id == match_name and isinstance(node.ctx, ast.Store)
+                for node in nodes
+            )
+            if stores != 1:
+                continue
+            for conversion in nodes:
+                if (not isinstance(conversion, ast.Call) or name(conversion.func) != "float"
+                        or len(conversion.args) != 1 or not isinstance(conversion.args[0], ast.Call)):
+                    continue
+                group = conversion.args[0]
+                if (isinstance(group.func, ast.Attribute) and group.func.attr == "group"
+                        and isinstance(group.func.value, ast.Name) and group.func.value.id == match_name
+                        and len(group.args) == 1 and isinstance(group.args[0], ast.Constant)
+                        and type(group.args[0].value) is int and group.args[0].value == last_group):
+                    warnings.append({
+                        "code": "possible_filename_float_suffix", "line": call.lineno,
+                        "message": "A greedy decimal group on a filename may capture its extension dot before float conversion",
+                    })
+                    break
+    return sorted(warnings, key=lambda warning: warning["line"])[:32]
+
+
+def _possible_bfloat_numpy_warnings(tree: ast.AST) -> list[dict]:
+    """Track a bounded autocast-output/list/cat conversion pattern."""
+    warnings = []
+    for function in (n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))):
+        nodes = list(ast.walk(function))
+        outputs = set()
+        for context in (n for n in nodes if isinstance(n, ast.With)):
+            if not any(isinstance(item.context_expr, ast.Call)
+                       and name(item.context_expr.func) == "torch.autocast"
+                       and any(k.arg == "dtype" and name(k.value) == "torch.bfloat16"
+                               for k in item.context_expr.keywords)
+                       for item in context.items):
+                continue
+            for assignment in (n for stmt in context.body for n in ast.walk(stmt) if isinstance(n, ast.Assign)):
+                if isinstance(assignment.value, ast.Call):
+                    outputs.update(t.id for t in assignment.targets if isinstance(t, ast.Name))
+        collections = set()
+        for call in (n for n in nodes if isinstance(n, ast.Call)):
+            if not (isinstance(call.func, ast.Attribute) and call.func.attr == "append"
+                    and isinstance(call.func.value, ast.Name) and len(call.args) == 1):
+                continue
+            arg = call.args[0]
+            if (any(isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id in outputs for n in ast.walk(arg))
+                    and not any(isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                                and n.func.attr in {"float", "double", "to", "type", "type_as"}
+                                for n in ast.walk(arg))):
+                collections.add(call.func.value.id)
+        for call in (n for n in nodes if isinstance(n, ast.Call)):
+            if (isinstance(call.func, ast.Attribute) and call.func.attr == "numpy"
+                    and isinstance(call.func.value, ast.Call) and name(call.func.value.func) == "torch.cat"
+                    and call.func.value.args and isinstance(call.func.value.args[0], ast.Name)
+                    and call.func.value.args[0].id in collections):
+                warnings.append({"code": "possible_bfloat16_numpy", "line": call.lineno,
+                                 "message": "An autocast bfloat16 output may reach NumPy without a supported dtype conversion; check the CUDA path."})
+    return warnings
+
+
+def _possible_shallow_checkpoint_warnings(tree: ast.AST) -> list[dict]:
+    """Warn when a shallow state-dictionary copy is later restored to the model."""
+    warnings = []
+    for function in (n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))):
+        nodes = list(ast.walk(function))
+        for assignment in (n for n in nodes if isinstance(n, ast.Assign)):
+            value = assignment.value
+            if not (isinstance(value, ast.Call) and not value.args and not value.keywords
+                    and isinstance(value.func, ast.Attribute) and value.func.attr == "copy"
+                    and isinstance(value.func.value, ast.Call) and not value.func.value.args
+                    and not value.func.value.keywords and isinstance(value.func.value.func, ast.Attribute)
+                    and value.func.value.func.attr == "state_dict"):
+                continue
+            model = value.func.value.func.value
+            names = {target.id for target in assignment.targets if isinstance(target, ast.Name)}
+            if any(isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+                   and call.func.attr == "load_state_dict" and call.lineno > assignment.lineno
+                   and ast.dump(call.func.value) == ast.dump(model) and call.args
+                   and isinstance(call.args[0], ast.Name) and call.args[0].id in names
+                   for call in nodes):
+                warnings.append({"code": "possible_shallow_state_checkpoint", "line": assignment.lineno,
+                                 "message": "A shallow state_dict copy can share tensor storage with the model; later updates may change the saved checkpoint."})
+    return warnings
+
+
+def _possible_petfinder_target_scale_warnings(tree: ast.AST) -> list[dict]:
+    """Identify a narrow observed unit mismatch; dataflow is not fully provable."""
+    numpy_aliases = {alias.asname or "numpy" for stmt in getattr(tree, "body", [])
+                     if isinstance(stmt, ast.Import) for alias in stmt.names if alias.name == "numpy"}
+    normalized = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Assign):
+            continue
+        targets = [target.id for target in node.targets if isinstance(target, ast.Name)]
+        for division in ast.walk(node.value):
+            if (isinstance(division, ast.BinOp) and isinstance(division.op, ast.Div)
+                    and isinstance(division.right, ast.Constant) and division.right.value == 100
+                    and any(isinstance(x, ast.Constant) and x.value == "Pawpularity"
+                            for x in ast.walk(division.left))):
+                normalized.update(targets)
+    if not {"y_mean", "y_std"}.issubset(normalized):
+        return []
+    warnings = []
+    for function in (n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))):
+        assignments = {}
+        for statement in function.body:
+            for call in (n for n in ast.walk(statement) if isinstance(n, ast.Call)):
+                if not (isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name)
+                        and call.func.value.id in numpy_aliases and call.func.attr == "clip"
+                        and len(call.args) >= 3 and isinstance(call.args[0], ast.Name)
+                        and isinstance(call.args[1], ast.Constant) and call.args[1].value == 1
+                        and isinstance(call.args[2], ast.Constant) and call.args[2].value == 100):
+                    continue
+                expression = assignments.get(call.args[0].id)
+                if (isinstance(expression, ast.BinOp) and isinstance(expression.op, ast.Add)
+                        and isinstance(expression.right, ast.Name) and expression.right.id == "y_mean"
+                        and isinstance(expression.left, ast.BinOp) and isinstance(expression.left.op, ast.Mult)
+                        and isinstance(expression.left.right, ast.Name) and expression.left.right.id == "y_std"):
+                    warnings.append({"code": "possible_petfinder_target_scale_mismatch", "line": call.lineno,
+                                     "message": "Pawpularity mean/std appear divided by 100, but predictions are clipped to 1–100 before scale restoration; verify validation and submission units."})
+            if isinstance(statement, ast.Assign):
+                for target in statement.targets:
+                    if isinstance(target, ast.Name):
+                        assignments[target.id] = statement.value
+    return warnings
+
+
+def _possible_timm_convnext_img_size_warnings(tree: ast.AST) -> list[dict]:
+    """Flag a bounded known signature mismatch without blocking candidate execution."""
+    aliases = {
+        alias.asname or "timm"
+        for statement in getattr(tree, "body", []) if isinstance(statement, ast.Import)
+        for alias in statement.names if alias.name == "timm"
+    }
+    constants = {}
+    writes = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            writes[node.id] = writes.get(node.id, 0) + 1
+        elif isinstance(node, ast.arg):
+            writes[node.arg] = writes.get(node.arg, 0) + 1
+    for statement in getattr(tree, "body", []):
+        if (isinstance(statement, ast.Assign) and len(statement.targets) == 1
+                and isinstance(statement.targets[0], ast.Name)
+                and isinstance(statement.value, ast.Constant)
+                and isinstance(statement.value.value, str)
+                and writes.get(statement.targets[0].id) == 1):
+            constants[statement.targets[0].id] = statement.value.value
+    result = []
+    for call in ast.walk(tree):
+        if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+                and isinstance(call.func.value, ast.Name) and call.func.value.id in aliases
+                and not writes.get(call.func.value.id) and call.func.attr == "create_model"
+                and call.args and any(k.arg == "img_size" for k in call.keywords)):
+            continue
+        arg = call.args[0]
+        model = arg.value if isinstance(arg, ast.Constant) else constants.get(arg.id) if isinstance(arg, ast.Name) else None
+        if isinstance(model, str) and model.startswith("convnext_"):
+            result.append({"code": "possible_timm_convnext_img_size", "line": call.lineno,
+                           "message": "This timm ConvNeXt constructor may reject img_size; verify the installed model signature."})
+    return result
+
+
+def _possible_groupnorm_warnings(tree):
+    """Propagate bounded integer sets through directly called constructors only."""
+    aliases = set()
+    for statement in tree.body:
+        if isinstance(statement, ast.ImportFrom) and statement.module == "torch":
+            aliases.update(
+                item.asname or item.name for item in statement.names if item.name == "nn"
+            )
+        if isinstance(statement, ast.Import):
+            aliases.update(
+                item.asname for item in statement.names if item.name == "torch.nn" and item.asname
+            )
+    if not aliases:
+        return []
+    if any(
+        isinstance(n, ast.Name)
+        and isinstance(n.ctx, (ast.Store, ast.Del))
+        and n.id in aliases | {"max", "min"}
+        for n in ast.walk(tree)
+    ):
+        return []
+    if any(
+        isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        and n.name in {"max", "min"}
+        for n in ast.walk(tree)
+    ):
+        return []
+    if any(
+        (alias.asname or alias.name.split(".")[0]) in {"max", "min"}
+        for n in ast.walk(tree)
+        if isinstance(n, (ast.Import, ast.ImportFrom))
+        for alias in n.names
+    ):
+        return []
+    if any(
+        isinstance(n, ast.Attribute)
+        and isinstance(n.ctx, (ast.Store, ast.Del))
+        and isinstance(n.value, ast.Name)
+        and n.value.id in aliases
+        and n.attr == "GroupNorm"
+        for n in ast.walk(tree)
+    ):
+        return []
+    functions = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+    classes = {n.name: n for n in tree.body if isinstance(n, ast.ClassDef)}
+    rebound = {
+        n.id
+        for stmt in tree.body
+        if not isinstance(stmt, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+        for n in ast.walk(stmt)
+        if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del))
+    }
+    functions = {k: v for k, v in functions.items() if k not in rebound}
+    classes = {k: v for k, v in classes.items() if k not in rebound}
+    global_env = {}
+    warnings = []
+    budget = [6000]
+
+    def bounded(values):
+        result = frozenset(values)
+        return (
+            result
+            if result and len(result) <= 16 and all(abs(v) <= 1000000 for v in result)
+            else None
+        )
+
+    def bind_call(definition, args, keywords, caller, depth, is_method=False):
+        parameters = definition.args
+        if parameters.vararg or parameters.kwarg or parameters.kwonlyargs:
+            return None
+        names = [p.arg for p in (*parameters.posonlyargs, *parameters.args)]
+        if is_method:
+            if not names or names[0] != "self":
+                return None
+            names = names[1:]
+        if len(args) > len(names) or any(k.arg is None or k.arg not in names for k in keywords):
+            return None
+        if len(parameters.defaults) > len(names):
+            return None
+        result = dict(global_env)
+        defaults = [None] * (len(names) - len(parameters.defaults)) + list(parameters.defaults)
+        for key, default in zip(names, defaults, strict=True):
+            result.pop(key, None)
+            if default is not None:
+                value = evaluate(default, global_env, depth + 1)
+                if value is not None:
+                    result[key] = value
+        supplied = set()
+        for key, arg in zip(names, args, strict=False):
+            supplied.add(key)
+            value = evaluate(arg, caller, depth + 1)
+            if value is None:
+                result.pop(key, None)
+            else:
+                result[key] = value
+        for keyword in keywords:
+            if keyword.arg in supplied:
+                return None
+            supplied.add(keyword.arg)
+            value = evaluate(keyword.value, caller, depth + 1)
+            if value is None:
+                result.pop(keyword.arg, None)
+            else:
+                result[keyword.arg] = value
+        return result
+
+    def evaluate(node, env, depth):
+        budget[0] -= 1
+        if budget[0] < 0 or depth > 18:
+            return None
+        if isinstance(node, ast.Constant) and type(node.value) is int:
+            return bounded([node.value])
+        if isinstance(node, ast.Name):
+            return env.get(node.id)
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+            value = evaluate(node.operand, env, depth + 1)
+            return bounded(-x for x in value) if value is not None else None
+        if isinstance(node, ast.BinOp) and isinstance(
+            node.op, (ast.Add, ast.Sub, ast.Mult, ast.FloorDiv)
+        ):
+            left, right = evaluate(node.left, env, depth + 1), evaluate(node.right, env, depth + 1)
+            if left is None or right is None or len(left) * len(right) > 64:
+                return None
+            if isinstance(node.op, ast.FloorDiv) and 0 in right:
+                return None
+            op = {
+                ast.Add: lambda x, y: x + y,
+                ast.Sub: lambda x, y: x - y,
+                ast.Mult: lambda x, y: x * y,
+                ast.FloorDiv: lambda x, y: x // y,
+            }[type(node.op)]
+            return bounded(op(x, y) for x, y in itertools.product(left, right))
+        if not isinstance(node, ast.Call):
+            return None
+        if isinstance(node.func, ast.Attribute):
+            if (
+                node.func.attr == "GroupNorm"
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id in aliases
+                and len(node.args) >= 2
+                and not node.keywords
+            ):
+                groups = evaluate(node.args[0], env, depth + 1)
+                channels = evaluate(node.args[1], env, depth + 1)
+                if groups is not None and channels is not None and len(groups) == 1:
+                    group = next(iter(groups))
+                    invalid = sorted(c for c in channels if group <= 0 or c <= 0 or c % group != 0)
+                    if invalid:
+                        warnings.append(
+                            {
+                                "code": "possible_groupnorm_divisibility",
+                                "line": node.lineno,
+                                "message": (
+                                    f"GroupNorm may receive groups={group} "
+                                    f"and incompatible channels {invalid}."
+                                ),
+                            }
+                        )
+            else:
+                evaluate(node.func.value, env, depth + 1)
+                for arg in node.args:
+                    evaluate(arg, env, depth + 1)
+                for keyword in node.keywords:
+                    evaluate(keyword.value, env, depth + 1)
+            return None
+        if not isinstance(node.func, ast.Name):
+            return None
+        called = node.func.id
+        if called in {"max", "min"} and not node.keywords and 2 <= len(node.args) <= 4:
+            values = [evaluate(arg, env, depth + 1) for arg in node.args]
+            if any(value is None for value in values) or math.prod(len(v) for v in values) > 64:
+                return None
+            return bounded(
+                (max if called == "max" else min)(items) for items in itertools.product(*values)
+            )
+        definition = functions.get(called)
+        is_method = False
+        if called in classes:
+            definition = next(
+                (
+                    n
+                    for n in classes[called].body
+                    if isinstance(n, ast.FunctionDef) and n.name == "__init__"
+                ),
+                None,
+            )
+            is_method = True
+        if definition is not None and not definition.decorator_list:
+            bound = bind_call(definition, node.args, node.keywords, env, depth + 1, is_method)
+            if bound is not None:
+                return execute(definition.body, bound, depth + 1)
+        return None
+
+    def assign(target, value, env):
+        if isinstance(target, ast.Name):
+            if value is None:
+                env.pop(target.id, None)
+            else:
+                env[target.id] = value
+
+    def execute(statements, env, depth):
+        if depth > 18 or budget[0] < 0:
+            return None
+        for statement in statements:
+            if budget[0] < 0:
+                break
+            if isinstance(statement, ast.If):
+                branches = (
+                    (statement.body,)
+                    if isinstance(statement.test, ast.Constant) and statement.test.value is True
+                    else (
+                        (statement.orelse,)
+                        if isinstance(statement.test, ast.Constant)
+                        and statement.test.value is False
+                        else (statement.body, statement.orelse)
+                    )
+                )
+                outcomes = []
+                for branch in branches:
+                    branch_env = dict(env)
+                    execute(branch, branch_env, depth + 1)
+                    outcomes.append(branch_env)
+                common = set.intersection(*(set(item) for item in outcomes))
+                merged = {
+                    key: bounded(itertools.chain.from_iterable(item[key] for item in outcomes))
+                    for key in common
+                }
+                env.clear()
+                env.update({key: value for key, value in merged.items() if value is not None})
+            elif isinstance(statement, (ast.Assign, ast.AnnAssign)) and statement.value is not None:
+                targets = (
+                    statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+                )
+                if (
+                    len(targets) == 1
+                    and isinstance(targets[0], (ast.Tuple, ast.List))
+                    and isinstance(statement.value, (ast.Tuple, ast.List))
+                    and len(targets[0].elts) == len(statement.value.elts)
+                ):
+                    vals = [evaluate(item, env, depth + 1) for item in statement.value.elts]
+                    for target, value in zip(targets[0].elts, vals, strict=True):
+                        assign(target, value, env)
+                else:
+                    value = evaluate(statement.value, env, depth + 1)
+                    for target in targets:
+                        assign(target, value, env)
+            elif isinstance(statement, ast.Expr):
+                evaluate(statement.value, env, depth + 1)
+            elif isinstance(statement, ast.Return):
+                return evaluate(statement.value, env, depth + 1) if statement.value else None
+        return None
+
+    execute(tree.body, global_env, 0)
+    unique = {(w["line"], w["message"]): w for w in warnings}
+    return sorted(unique.values(), key=lambda warning: warning["line"])[:32]
+
+
+def _possible_numpy_row_width_warnings(tree):
+    """Warn only for a narrowly resolved list-to-array feature assignment."""
+    aliases = {a.asname or a.name for s in tree.body if isinstance(s, ast.Import)
+               for a in s.names if a.name == "numpy"}
+    if not aliases:
+        return []
+    assigned = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            assigned[node.id] = assigned.get(node.id, 0) + 1
+    aliases = {name for name in aliases if assigned.get(name, 0) == 0}
+    constants = {s.targets[0].id: s.value.value for s in tree.body
+                 if isinstance(s, ast.Assign) and len(s.targets) == 1
+                 and isinstance(s.targets[0], ast.Name)
+                 and assigned.get(s.targets[0].id) == 1
+                 and isinstance(s.value, ast.Constant) and type(s.value.value) is int}
+
+    def numpy_call(node, method):
+        return (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name) and node.func.value.id in aliases
+                and node.func.attr == method)
+
+    def count_updates(statements, name):
+        total = 0
+        for statement in statements:
+            if any(isinstance(n, (ast.Break, ast.Continue, ast.Return, ast.Raise, ast.Yield, ast.YieldFrom))
+                   for n in ast.walk(statement)):
+                return None
+            if isinstance(statement, ast.For) and isinstance(statement.iter, ast.Call) and (
+                isinstance(statement.iter.func, ast.Name) and statement.iter.func.id == "range"
+                and assigned.get("range", 0) == 0 and len(statement.iter.args) == 1
+                and not statement.iter.keywords and isinstance(statement.iter.args[0], ast.Constant)
+                and type(statement.iter.args[0].value) is int and 0 <= statement.iter.args[0].value <= 100
+                and not statement.orelse
+            ):
+                count = count_updates(statement.body, name)
+                if count is None:
+                    return None
+                total += statement.iter.args[0].value * count
+            elif (isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call)
+                  and isinstance(statement.value.func, ast.Attribute)
+                  and isinstance(statement.value.func.value, ast.Name)
+                  and statement.value.func.value.id == name):
+                call = statement.value
+                if call.keywords or len(call.args) != 1 or any(
+                    isinstance(n, ast.Name) and n.id == name for n in ast.walk(call.args[0])
+                ):
+                    return None
+                if call.func.attr == "append":
+                    total += 1
+                elif call.func.attr == "extend" and isinstance(call.args[0], (ast.List, ast.Tuple)) and not any(
+                    isinstance(e, ast.Starred) for e in call.args[0].elts
+                ):
+                    total += len(call.args[0].elts)
+                else:
+                    return None
+            elif any(isinstance(n, ast.Name) and n.id == name for n in ast.walk(statement)):
+                return None
+        return total
+
+    widths = {}
+    for function in (s for s in tree.body if isinstance(s, ast.FunctionDef) and not s.decorator_list):
+        if assigned.get(function.name, 0) or len(function.body) < 2:
+            continue
+        end = function.body[-1]
+        if not (isinstance(end, ast.Return) and numpy_call(end.value, "asarray")
+                and len(end.value.args) == 1 and isinstance(end.value.args[0], ast.Name)):
+            continue
+        name = end.value.args[0].id
+        starts = [i for i, s in enumerate(function.body[:-1]) if isinstance(s, ast.Assign)
+                  and len(s.targets) == 1 and isinstance(s.targets[0], ast.Name)
+                  and s.targets[0].id == name and isinstance(s.value, ast.List) and not s.value.elts]
+        if len(starts) != 1 or assigned.get(name) != 1:
+            continue
+        count = count_updates(function.body[starts[0] + 1:-1], name)
+        if count is not None:
+            widths[function.name] = count
+    warnings = []
+    for function in (s for s in tree.body if isinstance(s, ast.FunctionDef)):
+        arrays = {}
+        for node in ast.walk(function):
+            if (isinstance(node, ast.Assign) and len(node.targets) == 1
+                    and isinstance(node.targets[0], ast.Name) and numpy_call(node.value, "zeros")
+                    and node.value.args and isinstance(node.value.args[0], ast.Tuple)
+                    and len(node.value.args[0].elts) == 2):
+                dimension = node.value.args[0].elts[1]
+                width = (dimension.value if isinstance(dimension, ast.Constant)
+                         and type(dimension.value) is int else constants.get(dimension.id)
+                         if isinstance(dimension, ast.Name) else None)
+                if width is not None and assigned.get(node.targets[0].id) == 1:
+                    arrays[node.targets[0].id] = width
+        for node in ast.walk(function):
+            if not (isinstance(node, ast.Assign) and len(node.targets) == 1
+                    and isinstance(node.targets[0], ast.Subscript)
+                    and isinstance(node.targets[0].value, ast.Name)
+                    and isinstance(node.targets[0].slice, (ast.Name, ast.Constant))
+                    and isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name)):
+                continue
+            destination = arrays.get(node.targets[0].value.id)
+            source = widths.get(node.value.func.id)
+            if source is not None and destination is not None and source != destination:
+                warnings.append({"code": "possible_numpy_row_width_mismatch", "line": node.lineno,
+                                 "message": f"Feature array has {source} elements but destination row has {destination}."})
+    return warnings
+
+
+def _possible_convnext_base_gpu_oom_warnings(tree: ast.AST, bindings: SourceResourceChecker) -> list[dict]:
+    """Flag the observed shape without claiming a hardware-independent bound."""
+    if not any(isinstance(n, ast.Call) and name(n.func) == "timm.create_model"
+               and n.args and isinstance(n.args[0], ast.Constant)
+               and n.args[0].value == "convnext_base" for n in ast.walk(tree)):
+        return []
+    large_resize = False
+    for n in ast.walk(tree):
+        if not (isinstance(n, ast.Call) and (name(n.func) or "").endswith(".Resize") and n.args):
+            continue
+        shape = n.args[0]
+        if isinstance(shape, (ast.Tuple, ast.List)) and len(shape.elts) == 2:
+            sides = [bindings._integer(item, n) for item in shape.elts]
+            if all(side is not None and side >= 384 for side in sides):
+                large_resize = True
+                break
+    if not large_resize:
+        return []
+    for n in ast.walk(tree):
+        if not (isinstance(n, ast.Call) and name(n.func) == "DataLoader"):
+            continue
+        keywords = {item.arg: item.value for item in n.keywords}
+        batch = bindings._integer(keywords.get("batch_size"), n)
+        if batch is not None and batch >= 64:
+            return [{"code": "possible_convnext_base_gpu_oom", "line": n.lineno,
+                     "message": "ConvNeXt Base with 384-pixel images and batch 64 exhausted an A10G in an observed run; check effective batch size and GPU memory. This is a risk advisory, not a guaranteed memory estimate."}]
+    return []
+
+
+def _possible_persistent_loader_ram_oom_warnings(
+    tree: ast.AST, bindings: SourceResourceChecker,
+    candidate_memory_limit_bytes: int | None,
+) -> list[dict]:
+    """Warn about the observed dual-loader pressure on a small RAM cgroup."""
+    if candidate_memory_limit_bytes is None or candidate_memory_limit_bytes <= 0:
+        return []
+
+    def possible_worker_count(value: ast.AST | None, call: ast.Call) -> int | None:
+        count = bindings._integer(value, call)
+        if count is not None:
+            return count
+        if isinstance(value, ast.Name):
+            value = bindings._binding(value.id, call)
+        if isinstance(value, ast.Call) and name(value.func) == "max":
+            # max(2, min(8, os.cpu_count() or 4)) guarantees at least two
+            # workers even though the nested CPU count is not statically known.
+            known = [bindings._integer(arg, call) for arg in value.args]
+            known = [number for number in known if number is not None]
+            return max(known) if known else None
+        if isinstance(value, ast.Call) and name(value.func) == "min":
+            # min(4, os.cpu_count() or 4) has an upper bound of four workers.
+            # Use that bound only for a nonblocking risk advisory.
+            known = [bindings._integer(arg, call) for arg in value.args]
+            known = [number for number in known if number is not None]
+            return min(known) if known else None
+        return None
+
+    image_open = any(isinstance(node, ast.Call) and name(node.func) == "Image.open"
+                     for node in ast.walk(tree))
+    crop_sizes = [bindings._integer(node.args[0], node) for node in ast.walk(tree)
+                  if isinstance(node, ast.Call) and node.args
+                  and (name(node.func) or "").endswith(("RandomResizedCrop", "CenterCrop"))]
+    known_crop = max((size for size in crop_sizes if size is not None and size >= 192), default=0)
+    fallback_area = known_crop**2 if image_open and known_crop else None
+    fallback_used = False
+    loaders = []
+    transient_loaders = []
+    for call in ast.walk(tree):
+        if not isinstance(call, ast.Call) or name(call.func) != "DataLoader":
+            continue
+        if bindings._non_image_dataset(call):
+            continue
+        area = bindings._image_area(call)
+        imputed_area = False
+        if area is None and fallback_area is not None:
+            # Transform factories can hide the resolution from _image_area.
+            # Use the script's known crop only for a nonblocking RAM advisory.
+            area = fallback_area
+            imputed_area = True
+        keywords = {item.arg: item.value for item in call.keywords}
+        workers = possible_worker_count(keywords.get("num_workers"), call)
+        batch = bindings._integer(keywords.get("batch_size"), call)
+        persistent = keywords.get("persistent_workers")
+        if (area is None or workers is None or batch is None
+                or workers < 2 or batch < 2):
+            continue
+        prefetch = bindings._integer(keywords.get("prefetch_factor"), call) or 2
+        estimated = workers * prefetch * batch * 3 * area * 4
+        if isinstance(persistent, ast.Constant) and persistent.value is False:
+            transient_loaders.append((call, estimated))
+        else:
+            loaders.append((call, estimated))
+            fallback_used = fallback_used or imputed_area
+    if len(loaders) >= 2:
+        estimated_buffers = sum(estimate for _, estimate in loaders)
+        if (estimated_buffers * (10 if fallback_used else 20)
+                >= candidate_memory_limit_bytes * (1 if fallback_used else 3)):
+            return [{
+                "code": "possible_dataloader_ram_cgroup_oom",
+                "line": loaders[0][0].lineno,
+                "message": (
+                    f"Two or more image DataLoaders could queue up to about "
+                    f"{estimated_buffers // (1024 * 1024)} MiB of prefetched tensor buffers "
+                    f"within a {candidate_memory_limit_bytes // (1024 * 1024)} MiB RAM "
+                    "cgroup, excluding worker processes and the model. An observed Cassava "
+                    "candidate with this pattern was killed by its 3 GiB container limit; "
+                    "reduce workers, batch size, prefetch, or concurrent persistent loaders. "
+                    "This is a risk advisory, not a guaranteed out-of-memory result."
+                ),
+            }]
+    for call, estimated in transient_loaders:
+        if estimated * 4 < candidate_memory_limit_bytes:
+            continue
+        return [{
+            "code": "possible_dataloader_ram_cgroup_oom",
+            "line": call.lineno,
+            "message": (
+                f"A nonpersistent image DataLoader could queue up to about "
+                f"{estimated // (1024 * 1024)} MiB of prefetched tensor buffers "
+                f"within a {candidate_memory_limit_bytes // (1024 * 1024)} MiB RAM "
+                "cgroup while its iterator is active, excluding worker processes and "
+                "the model. An observed Cassava candidate with this pattern was killed "
+                "by its 3 GiB container limit; reduce workers, batch, or prefetch. "
+                "This is a risk advisory, not a guaranteed out-of-memory result."
+            ),
+        }]
+    return []
+
+
+def _possible_loader_factory_ram_oom_warnings(
+    tree: ast.AST, bindings: SourceResourceChecker,
+    candidate_memory_limit_bytes: int | None,
+) -> list[dict]:
+    """Catch repeated image-loader factories with persistent prefetch queues."""
+    if candidate_memory_limit_bytes is None or candidate_memory_limit_bytes <= 0:
+        return []
+    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)]
+    rgb_images = any(name(call.func) == "Image.open" for call in calls)
+    crops = [bindings._integer(call.args[0], call) for call in calls
+             if call.args and (name(call.func) or "").endswith(("RandomResizedCrop", "CenterCrop"))]
+    crop_size = max((side for side in crops if side is not None), default=0)
+    if not rgb_images or crop_size < 192:
+        return []
+    for factory in (node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)):
+        loader = next((call for call in ast.walk(factory)
+                       if isinstance(call, ast.Call) and name(call.func) == "DataLoader"
+                       and any(keyword.arg is None for keyword in call.keywords)), None)
+        if loader is None:
+            continue
+        dict_values = [statement.value for statement in factory.body
+                       if isinstance(statement, ast.Assign)
+                       and isinstance(statement.value, ast.Call)
+                       and name(statement.value.func) == "dict"
+                       and any(isinstance(target, ast.Name)
+                               and target.id == "kw" for target in statement.targets)]
+        if not dict_values:
+            continue
+        parameters = {item.arg: item.value for item in dict_values[0].keywords}
+        batch = bindings._integer(parameters.get("batch_size"), dict_values[0])
+        if batch is None or batch < 32 or "num_workers" not in parameters:
+            continue
+        persistent = False
+        prefetch = 2
+        for assignment in ast.walk(factory):
+            if not isinstance(assignment, ast.Assign):
+                continue
+            for target in assignment.targets:
+                if not (isinstance(target, ast.Subscript)
+                        and isinstance(target.value, ast.Name)
+                        and target.value.id == "kw"
+                        and isinstance(target.slice, ast.Constant)):
+                    continue
+                if target.slice.value == "persistent_workers":
+                    persistent = isinstance(assignment.value, ast.Constant) and assignment.value.value is True
+                elif target.slice.value == "prefetch_factor":
+                    prefetch = bindings._integer(assignment.value, assignment) or 2
+        if not persistent:
+            continue
+        invocations = [call for call in calls if name(call.func) == factory.name]
+        if len(invocations) < 2:
+            continue
+        lower_buffer_bytes = len(invocations) * 2 * prefetch * batch * 3 * crop_size**2 * 4
+        # Prefetched tensors are only part of the cgroup footprint. A measured
+        # three-loader Cassava candidate crossed 3 GiB after five epochs even
+        # though this lower bound was about 14% of the limit.
+        if lower_buffer_bytes * 25 < candidate_memory_limit_bytes * 3:
+            continue
+        return [{
+            "code": "possible_dataloader_ram_cgroup_oom",
+            "line": loader.lineno,
+            "message": (
+                f"A persistent image DataLoader factory is called {len(invocations)} times "
+                f"with batch {batch}, crop {crop_size}, and prefetch {prefetch}; even two "
+                f"workers per loader can queue about {lower_buffer_bytes // (1024 * 1024)} "
+                f"MiB within a {candidate_memory_limit_bytes // (1024 * 1024)} MiB "
+                "RAM cgroup, excluding model and worker-process memory. An observed "
+                "Cassava candidate with this pattern was killed by its 3 GiB container limit. "
+                "Reduce concurrent loaders, workers, batch, or prefetch. This is a risk advisory."
+            ),
+        }]
+    return []
+
+
+def _possible_shared_loader_kwargs_ram_oom_warnings(
+    tree: ast.AST, bindings: SourceResourceChecker,
+    candidate_memory_limit_bytes: int | None,
+) -> list[dict]:
+    """Warn about shared image-loader worker settings under a tight RAM cap."""
+    if candidate_memory_limit_bytes is None or candidate_memory_limit_bytes <= 0:
+        return []
+    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)]
+    if not any(name(call.func) == "Image.open" for call in calls):
+        return []
+    crops = [bindings._integer(call.args[0], call) for call in calls
+             if call.args and (name(call.func) or "").endswith(
+                 ("RandomResizedCrop", "CenterCrop"))]
+    crop_size = max((side for side in crops if side is not None), default=0)
+    if not crop_size and crops:
+        crop_size = max((statement.value.value for statement in getattr(tree, "body", [])
+                         if isinstance(statement, ast.Assign)
+                         and any(isinstance(target, ast.Name) and target.id == "IMG_SIZE"
+                                 for target in statement.targets)
+                         and isinstance(statement.value, ast.Constant)
+                         and type(statement.value.value) is int), default=0)
+    if crop_size < 192:
+        return []
+    def possible_workers(value: ast.AST | None, context: ast.AST,
+                         scope: ast.AST) -> int | None:
+        """Use a known branch/cap for a warning, never for hard admission."""
+        count = bindings._integer(value, context)
+        if isinstance(value, ast.Name):
+            variable = value.id
+            value = bindings._binding(variable, context)
+            # The binding resolver may see only the last assignment (often
+            # the CPU branch's zero workers). An image-loader advisory needs
+            # the possible CUDA branch too; never use it for hard admission.
+            branch_counts = [possible_workers(statement.value, statement, scope)
+                             for statement in ast.walk(scope)
+                             if isinstance(statement, ast.Assign)
+                             and any(isinstance(target, ast.Name) and target.id == variable
+                                     for target in statement.targets)
+                             and isinstance(statement.value, (ast.Call, ast.Constant))]
+            known = [number for number in branch_counts if number is not None]
+            if known:
+                count = max([count or 0, *known])
+        if isinstance(value, ast.IfExp):
+            branches = [possible_workers(value.body, context, scope),
+                        possible_workers(value.orelse, context, scope)]
+            known = [number for number in branches if number is not None]
+            return max([count or 0, *known]) if known else count
+        if isinstance(value, ast.Call) and name(value.func) in {"min", "max"}:
+            known = [bindings._integer(arg, context) for arg in value.args]
+            known = [number for number in known if number is not None]
+            if known:
+                # A fixed min() argument caps workers; a fixed max() argument
+                # establishes a minimum. Both justify a nonblocking advisory.
+                return max(count or 0, min(known) if name(value.func) == "min" else max(known))
+        return count
+
+    scopes = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)]
+    scopes.extend(node for node in ast.walk(tree)
+                  if isinstance(node, ast.If)
+                  and isinstance(node.test, ast.Compare)
+                  and isinstance(node.test.left, ast.Name)
+                  and node.test.left.id == "__name__"
+                  and len(node.test.ops) == 1
+                  and isinstance(node.test.ops[0], ast.Eq)
+                  and len(node.test.comparators) == 1
+                  and isinstance(node.test.comparators[0], ast.Constant)
+                  and node.test.comparators[0].value == "__main__")
+    for scope in scopes:
+        loader_calls = [call for call in ast.walk(scope)
+                        if isinstance(call, ast.Call) and name(call.func) == "DataLoader"]
+        shared_names = {item.value.id for call in loader_calls for item in call.keywords
+                        if item.arg is None and isinstance(item.value, ast.Name)}
+        for shared_name in shared_names:
+            loaders = [call for call in loader_calls if any(
+                item.arg is None and isinstance(item.value, ast.Name)
+                and item.value.id == shared_name for item in call.keywords)]
+            if len(loaders) < 2:
+                continue
+            settings = next((node.value for node in ast.walk(scope)
+                             if isinstance(node, ast.Assign)
+                             and any(isinstance(target, ast.Name) and target.id == shared_name
+                                     for target in node.targets)
+                             and isinstance(node.value, ast.Call)
+                             and name(node.value.func) == "dict"), None)
+            if settings is None:
+                continue
+            parameters = {item.arg: item.value for item in settings.keywords}
+            workers = possible_workers(parameters.get("num_workers"), settings, scope)
+            if workers is None or workers < 2:
+                continue
+            indexed = {}
+            for assignment in ast.walk(scope):
+                if not isinstance(assignment, ast.Assign):
+                    continue
+                for target in assignment.targets:
+                    if (isinstance(target, ast.Subscript)
+                            and isinstance(target.value, ast.Name)
+                            and target.value.id == shared_name
+                            and isinstance(target.slice, ast.Constant)):
+                        indexed[target.slice.value] = assignment.value
+            persistent = (isinstance(indexed.get("persistent_workers"), ast.Constant)
+                          and indexed["persistent_workers"].value is True)
+            if not persistent and len(loaders) < 3:
+                continue
+            prefetch = bindings._integer(indexed.get("prefetch_factor"), scope) or 2
+            batches = [bindings._integer(next(
+                (item.value for item in call.keywords if item.arg == "batch_size"),
+                parameters.get("batch_size")), call) for call in loaders]
+            if any(batch is None or batch < 2 for batch in batches):
+                continue
+            estimated_buffers = sum(workers * prefetch * batch * 3 * crop_size**2 * 4
+                                    for batch in batches)
+            # Three nonpersistent loaders can repeatedly create large worker
+            # pools across epochs. Their queues need not coexist, so use this
+            # estimate only for a nonblocking risk advisory.
+            if persistent:
+                risky = estimated_buffers * 4 >= candidate_memory_limit_bytes
+            else:
+                risky = estimated_buffers * 25 >= candidate_memory_limit_bytes * 3
+            if not risky:
+                continue
+            return [{
+                "code": "possible_dataloader_ram_cgroup_oom",
+                "line": loaders[0].lineno,
+                "message": (
+                    f"{len(loaders)} image DataLoaders share "
+                    f"{'persistent' if persistent else 'nonpersistent'} worker settings. "
+                    f"Their aggregate prefetch estimate is about "
+                    f"{estimated_buffers // (1024 * 1024)} MiB of "
+                    f"{crop_size}-pixel tensor buffers within a "
+                    f"{candidate_memory_limit_bytes // (1024 * 1024)} MiB RAM cgroup, "
+                    "excluding worker processes and model memory; transient queues "
+                    "need not coexist. Reduce workers, prefetch, or batch size. "
+                    "This is a risk advisory, not a guaranteed memory bound."
+                ),
+            }]
+    return []
+
+
+def _possible_silent_checkpoint_shape_skip_warnings(tree):
+    """Flag shape-filtered tensor copies that may omit pretrained parameters."""
+    warnings = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.If):
+            continue
+        compares_shapes = any(
+            isinstance(test, ast.Compare)
+            and any(isinstance(op, ast.Eq) for op in test.ops)
+            and sum(isinstance(part, ast.Attribute) and part.attr == "shape"
+                    for part in [test.left, *test.comparators]) >= 2
+            for test in ast.walk(node.test)
+        )
+        copies_tensor = any(
+            isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+            and call.func.attr == "copy_"
+            for statement in node.body for call in ast.walk(statement)
+        )
+        if compares_shapes and copies_tensor:
+            warnings.append({"code": "possible_silent_checkpoint_shape_skip", "line": node.lineno,
+                             "message": "Shape-filtered checkpoint copies can skip pretrained tensors; verify missing keys and adapt incompatible embeddings."})
+    return warnings
+
+
+def _possible_protected_home_path_warnings(tree):
+    """Flag literal root-home paths that a non-root candidate may not stat."""
+    warnings = []
+    for call in ast.walk(tree):
+        if not (isinstance(call, ast.Call) and name(call.func) == "Path"
+                and call.args and isinstance(call.args[0], ast.Constant)
+                and isinstance(call.args[0].value, str)):
+            continue
+        path = call.args[0].value
+        if path == "/root" or path.startswith("/root/"):
+            warnings.append({
+                "code": "possible_protected_home_path",
+                "line": call.lineno,
+                "message": (
+                    "A literal /root path may raise PermissionError even during exists() "
+                    "when the candidate runs as a non-root user; use the configured "
+                    "model cache or handle PermissionError before training."
+                ),
+            })
+    return warnings
+
+
+def _possible_weighted_ce_bfloat16_warnings(tree):
+    """Flag an observed weighted-loss dtype mismatch under bfloat16 autocast."""
+    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)]
+    weighted_ce = any(
+        (name(call.func) or "").endswith("CrossEntropyLoss")
+        and any(keyword.arg == "weight" and not (
+            isinstance(keyword.value, ast.Constant) and keyword.value.value is None
+        ) for keyword in call.keywords)
+        for call in calls
+    )
+    float32_weight = any(
+        name(call.func) in {"torch.as_tensor", "torch.tensor"}
+        and any(keyword.arg == "dtype" and name(keyword.value) == "torch.float32"
+                for keyword in call.keywords)
+        for call in calls
+    )
+    bfloat16 = any(name(node) == "torch.bfloat16" for node in ast.walk(tree))
+    if not (weighted_ce and float32_weight and bfloat16):
+        return []
+    for scope in (node for node in ast.walk(tree) if isinstance(node, ast.With)):
+        if not any(isinstance(item.context_expr, ast.Call)
+                   and (name(item.context_expr.func) or "").endswith("autocast")
+                   for item in scope.items):
+            continue
+        for call in (node for node in ast.walk(scope) if isinstance(node, ast.Call)):
+            if name(call.func) != "criterion" or not call.args:
+                continue
+            if (isinstance(call.args[0], ast.Call)
+                    and isinstance(call.args[0].func, ast.Attribute)
+                    and call.args[0].func.attr == "float"):
+                continue
+            return [{
+                "code": "possible_weighted_ce_bfloat16_mismatch",
+                "line": call.lineno,
+                "message": (
+                    "An observed candidate passed bfloat16 logits to a CrossEntropyLoss "
+                    "with float32 class weights inside autocast and raised a dtype mismatch. "
+                    "Compute this loss in float32 or align logits and weights."
+                ),
+            }]
+    return []
+
+
+def _possible_batched_crop_advanced_index_warnings(tree: ast.AST) -> list[dict]:
+    """Warn about observed crop-index patterns that change NCHW layout."""
+    warnings = []
+    arange_batch_names = {
+        target.id
+        for assignment in ast.walk(tree)
+        if isinstance(assignment, ast.Assign)
+        for target in assignment.targets
+        if isinstance(target, ast.Name)
+        and isinstance(assignment.value, ast.Subscript)
+        and isinstance(assignment.value.value, ast.Call)
+        and name(assignment.value.value.func) == "torch.arange"
+    }
+
+    def expanded_spatial_index(index: ast.AST) -> bool:
+        return (isinstance(index, ast.Subscript)
+                and isinstance(index.slice, ast.Tuple)
+                and any(isinstance(part, ast.Constant) and part.value is None
+                        for part in index.slice.elts))
+
+    for subscript in (node for node in ast.walk(tree) if isinstance(node, ast.Subscript)):
+        indices = subscript.slice
+        if (isinstance(indices, ast.Tuple) and len(indices.elts) == 4
+                and isinstance(indices.elts[0], ast.Name)
+                and indices.elts[0].id in arange_batch_names
+                and isinstance(indices.elts[1], ast.Slice)
+                and indices.elts[1].lower is None
+                and indices.elts[1].upper is None
+                and indices.elts[1].step is None
+                and all(expanded_spatial_index(index) for index in indices.elts[2:])):
+            warnings.append({
+                "code": "possible_nonadjacent_advanced_index_layout",
+                "line": subscript.lineno,
+                "message": (
+                    "A batch index separated from spatial advanced indices by the "
+                    "channel slice can move channels to the last axis. An observed "
+                    "Cassava crop produced (batch, height, width, channels), then "
+                    "failed NCHW normalization. Verify the gathered shape and "
+                    "permute back to (batch, channels, height, width) if needed."
+                ),
+            })
+        if not (isinstance(indices, ast.Tuple) and len(indices.elts) == 4
+                and all(isinstance(index, ast.Slice)
+                        and index.lower is None and index.upper is None
+                        and index.step is None for index in indices.elts[:2])):
+            continue
+        spatial = indices.elts[2:]
+        if not all(isinstance(index, ast.Call)
+                   and isinstance(index.func, ast.Attribute)
+                   and index.func.attr in {"view", "reshape"}
+                   and index.args and isinstance(index.args[0], ast.Name)
+                   for index in spatial):
+            continue
+        if spatial[0].args[0].id != spatial[1].args[0].id:
+            continue
+        warnings.append({
+            "code": "possible_batched_crop_advanced_index",
+            "line": subscript.lineno,
+            "message": (
+                "Two spatial index arrays shaped with the batch size in "
+                "x[:, :, rows, cols] can add another batch axis. Select each "
+                "sample with an explicit batch index and verify that the "
+                "result has shape (batch, channels, height, width)."
+            ),
+        })
+    return warnings
+
+
+def _possible_cpu_adapter_preprocess_gap_warnings(tree: ast.AST) -> list[dict]:
+    """Find an observed CPU adapter that bypasses the real batch transform."""
+    if not isinstance(tree, ast.Module):
+        return []
+    adapter = next((node for node in tree.body
+                    if isinstance(node, ast.ClassDef) and node.name == "CandidateAdapter"), None)
+    if adapter is None:
+        return []
+    adapter_steps = [node for node in adapter.body
+                     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                     and node.name in {"build_train_batch", "training_step"}]
+    train_step = next((node for node in adapter_steps if node.name == "training_step"), None)
+    if train_step is None:
+        return []
+    real_train = [node for node in tree.body
+                  if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                  and node.name in {"main", "train", "run_training"}]
+    transforms = {node.name for node in tree.body
+                  if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                  and "batch" in node.name and node.name.startswith("prepare_")}
+    if not transforms:
+        return []
+    real_calls = {name(call.func) for function in real_train
+                  for call in ast.walk(function) if isinstance(call, ast.Call)}
+    adapter_calls = {name(call.func) for method in adapter_steps
+                     for call in ast.walk(method) if isinstance(call, ast.Call)}
+    omitted = sorted((real_calls & transforms) - adapter_calls)
+    if not omitted:
+        return []
+    return [{
+        "code": "possible_cpu_adapter_skips_training_preprocess",
+        "line": train_step.lineno,
+        "message": (
+            "The real training loop calls " + ", ".join(omitted) +
+            " before its model step, but CandidateAdapter's CPU train path does "
+            "not call that transform. A two-epoch CPU smoke may therefore miss "
+            "runtime augmentation or normalization bugs. Reuse the same "
+            "batch preparation path in the adapter."
+        ),
+    }]
+
+
+def _possible_short_probe_epoch_budget_warnings(tree: ast.AST) -> list[dict]:
+    """Flag epoch planning from a very short startup-contaminated timing probe."""
+    assignments = [node for node in ast.walk(tree)
+                   if isinstance(node, (ast.Assign, ast.AnnAssign))]
+
+    def targets(node):
+        if isinstance(node, ast.AnnAssign):
+            return [node.target]
+        return node.targets
+
+    def assigned(name_to_find):
+        return [node for node in assignments
+                if any(isinstance(target, ast.Name) and target.id == name_to_find
+                       for target in targets(node))]
+
+    short_probe = any(
+        isinstance(node.value, ast.Constant)
+        and isinstance(node.value.value, int)
+        and 0 < node.value.value <= 8
+        for node in assigned("probe_steps")
+    )
+    step_estimate = any(
+        isinstance(node.value, ast.BinOp) and isinstance(node.value.op, ast.Div)
+        and any(isinstance(part, ast.Name) and part.id == "probe_done"
+                for part in ast.walk(node.value.right))
+        for node in assigned("per_step")
+    )
+    epoch_estimate = any(
+        {"per_step", "steps_per_epoch"}.issubset(
+            {part.id for part in ast.walk(node.value) if isinstance(part, ast.Name)}
+        ) for node in assigned("epoch_est")
+    )
+    if not (short_probe and step_estimate and epoch_estimate):
+        return []
+    for node in assigned("n_epochs"):
+        names = {part.id for part in ast.walk(node.value) if isinstance(part, ast.Name)}
+        if {"remaining", "epoch_est"}.issubset(names):
+            return [{
+                "code": "possible_short_probe_epoch_budget",
+                "line": node.lineno,
+                "message": (
+                    "Planning all epochs from eight or fewer startup training steps can "
+                    "overestimate steady-state epoch time and collapse training to one "
+                    "epoch. Measure warmed-up steps or revise the plan after an epoch."
+                ),
+            }]
+    return []
+
+
+def _possible_post_training_timeout_warnings(
+    tree: ast.AST, execution_timeout_seconds: int | None,
+) -> list[dict]:
+    """Warn when a late training cutoff precedes repeated inference and submission."""
+    train_end = literal_assignment(tree, "TRAIN_END")
+    if (type(train_end) not in {int, float} or train_end <= 0
+            or type(execution_timeout_seconds) not in {int, float}
+            or execution_timeout_seconds <= 0
+            or train_end * 20 < execution_timeout_seconds * 17):
+        return []
+    scopes = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)]
+    scopes.extend(node for node in ast.walk(tree)
+                  if isinstance(node, ast.If)
+                  and isinstance(node.test, ast.Compare)
+                  and isinstance(node.test.left, ast.Name)
+                  and node.test.left.id == "__name__"
+                  and len(node.test.ops) == 1
+                  and isinstance(node.test.ops[0], ast.Eq)
+                  and len(node.test.comparators) == 1
+                  and isinstance(node.test.comparators[0], ast.Constant)
+                  and node.test.comparators[0].value == "__main__")
+    for scope in scopes:
+        calls = [node for node in ast.walk(scope) if isinstance(node, ast.Call)]
+        for loop in (node for node in ast.walk(scope) if isinstance(node, ast.While)):
+            if (not any(isinstance(node, ast.Name) and node.id == "TRAIN_END"
+                        for node in ast.walk(loop.test))
+                    or not any(isinstance(node, ast.Call) and name(node.func) == "time.time"
+                               for node in ast.walk(loop.test))):
+                continue
+            after = [call for call in calls if call.lineno > loop.end_lineno]
+            predictions = [call for call in after if name(call.func) == "predict_probs"]
+            submissions = [call for call in after if name(call.func) == "write_submission"]
+            if (len(predictions) < 3 or not submissions
+                    or not any(submit.lineno > max(call.lineno for call in predictions)
+                               for submit in submissions)):
+                continue
+            reserve = execution_timeout_seconds - train_end
+            return [{
+                "code": "possible_post_training_timeout",
+                "line": loop.lineno,
+                "message": (
+                    f"Training may run until {train_end:g} seconds of a "
+                    f"{execution_timeout_seconds:g}-second candidate limit, leaving at most "
+                    f"{reserve:g} seconds for repeated prediction, final validation, and "
+                    "submission. An observed Cassava candidate timed out before its final "
+                    "score and submission; reserve more whole-script time. This is a risk "
+                    "advisory, not a static runtime guarantee."
+                ),
+            }]
+    return []
+
+
+def _possible_cpu_fixture_in_main_warnings(tree: ast.AST) -> list[dict]:
+    """Flag an unconditional CPU-only fixture call in the GPU candidate entrypoint."""
+    warnings = []
+    for scope in getattr(tree, "body", ()):
+        if (not isinstance(scope, ast.If) or not isinstance(scope.test, ast.Compare)
+                or not isinstance(scope.test.left, ast.Name)
+                or scope.test.left.id != "__name__"
+                or len(scope.test.ops) != 1 or not isinstance(scope.test.ops[0], ast.Eq)
+                or len(scope.test.comparators) != 1
+                or not isinstance(scope.test.comparators[0], ast.Constant)
+                or scope.test.comparators[0].value != "__main__"):
+            continue
+        for statement in scope.body:
+            call = statement.value if isinstance(statement, ast.Expr) else None
+            if (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+                    and call.func.attr == "run_cpu_fixture"):
+                warnings.append({
+                    "code": "possible_cpu_fixture_in_gpu_main",
+                    "line": statement.lineno,
+                    "message": (
+                        "The candidate's main entrypoint runs its CPU-only fixture before "
+                        "training. The GPU candidate may hide that fixture, causing an "
+                        "early FileNotFoundError; run it only in the preflight service."
+                    ),
+                })
+    return warnings
+
+
+def _possible_repeated_full_training_timeout_warnings(
+    tree: ast.AST, execution_timeout_seconds: int | None,
+) -> list[dict]:
+    """Warn when a short candidate budget covers holdout training and a full refit."""
+    if (type(execution_timeout_seconds) is not int
+            or execution_timeout_seconds > 900):
+        return []
+    image_size = literal_assignment(tree, "IMG_SIZE")
+    if type(image_size) is not int:
+        image_size = literal_assignment(tree, "IMAGE_SIZE")
+    full_resolution_image_training = (
+        type(image_size) is int and image_size >= 224
+        and has_call(tree, "Image.open") and has_call(tree, "DataLoader")
+    )
+
+    def bounded_epochs(expression: ast.AST) -> int | None:
+        if isinstance(expression, ast.Constant) and type(expression.value) is int:
+            return expression.value
+        if isinstance(expression, ast.Name):
+            matches = assigned(tree, expression.id)
+            if len(matches) == 1:
+                value_node = value(matches[0])
+                if (isinstance(value_node, ast.Constant)
+                        and type(value_node.value) is int):
+                    return value_node.value
+        return None
+
+    for scope in ast.walk(tree):
+        if not isinstance(scope, ast.FunctionDef):
+            continue
+        loops = [node for node in scope.body if isinstance(node, ast.For)
+                 and isinstance(node.iter, ast.Call)
+                 and name(node.iter.func) == "range" and len(node.iter.args) == 1]
+        for first, second in zip(loops, loops[1:]):
+            first_epochs = bounded_epochs(first.iter.args[0])
+            second_epochs = bounded_epochs(second.iter.args[0])
+            same_expression = (ast.dump(first.iter.args[0])
+                               == ast.dump(second.iter.args[0]))
+            if first_epochs is not None and second_epochs is not None:
+                total_epochs = first_epochs + second_epochs
+                if total_epochs < 6 and not (
+                    total_epochs >= 4 and first_epochs >= 2
+                    and second_epochs >= 2 and full_resolution_image_training
+                ):
+                    continue
+            elif not same_expression:
+                continue
+            if (not any(isinstance(node, ast.Name) and node.id == "train_loader"
+                               for node in ast.walk(first))
+                    or not any(isinstance(node, ast.Name) and node.id == "full_loader"
+                               for node in ast.walk(second))
+                    or not any(isinstance(node, ast.Call)
+                               and isinstance(node.func, ast.Attribute)
+                               and node.func.attr == "to_csv"
+                               and node.lineno > second.end_lineno
+                               for node in ast.walk(scope))):
+                continue
+            epoch_description = (f"({first_epochs}+{second_epochs} epochs)"
+                                 if first_epochs is not None and second_epochs is not None
+                                 else "with a repeated epoch count")
+            return [{
+                "code": "possible_repeated_full_training_timeout",
+                "line": second.lineno,
+                "message": (
+                    f"A holdout training phase is followed by a full-data refit "
+                    f"{epoch_description}, then submission inference, inside "
+                    f"a {execution_timeout_seconds}-second candidate limit. A matching "
+                    "Cassava candidate timed out after reporting holdout accuracy; "
+                    "budget the entire script or reduce the second phase."
+                ),
+            }]
+    return []
+
+
+def _possible_full_image_epoch_timeout_warnings(
+    tree: ast.AST, execution_timeout_seconds: int | None,
+) -> list[dict]:
+    """Advise on many full image epochs within a short script limit."""
+    if (type(execution_timeout_seconds) is not int
+            or execution_timeout_seconds > 900):
+        return []
+    image_size = literal_assignment(tree, "IMG_SIZE")
+
+    def possible_epoch_count(variable: str) -> int | None:
+        assignments = assigned(tree, variable)
+        if len(assignments) != 1:
+            return None
+        expression = value(assignments[0])
+        if isinstance(expression, ast.Constant) and type(expression.value) is int:
+            return expression.value
+        if isinstance(expression, ast.IfExp):
+            branches = (expression.body, expression.orelse)
+            if all(isinstance(branch, ast.Constant) and type(branch.value) is int
+                   for branch in branches):
+                return max(branch.value for branch in branches)
+        return None
+
+    epoch_variable = next((variable for variable in ("epochs", "MAX_EPOCHS", "EPOCHS")
+                           if possible_epoch_count(variable) is not None), None)
+    epochs = possible_epoch_count(epoch_variable) if epoch_variable else None
+    if (type(image_size) is not int or image_size < 224
+            or type(epochs) is not int
+            or epochs < (3 if image_size >= 448 else 5 if image_size >= 320 else 8)
+            or not has_call(tree, "Image.open")
+            or not has_call(tree, "DataLoader")):
+        return []
+    for scope in ast.walk(tree):
+        if not isinstance(scope, (ast.FunctionDef, ast.If)):
+            continue
+        for loop in scope.body:
+            if (not isinstance(loop, ast.For)
+                    or not isinstance(loop.iter, ast.Call)
+                    or name(loop.iter.func) != "range"
+                    or len(loop.iter.args) != 1
+                    or not isinstance(loop.iter.args[0], ast.Name)
+                    or loop.iter.args[0].id != epoch_variable
+                    or not any((isinstance(node, ast.Name) and node.id == "train_loader")
+                               or (isinstance(node, ast.Constant) and node.value == "train_loader")
+                               for node in ast.walk(loop))
+                    or not any((isinstance(node, ast.Name)
+                                and node.id in {"validation_loader", "valid_loader"})
+                               or (isinstance(node, ast.Constant)
+                                   and node.value in {"validation_loader", "valid_loader"})
+                               for node in ast.walk(loop))
+                    or not any(isinstance(node, ast.Call)
+                               and isinstance(node.func, ast.Attribute)
+                               and node.func.attr == "to_csv"
+                               and node.lineno > loop.end_lineno
+                               for node in ast.walk(scope))):
+                continue
+            return [{
+                "code": "possible_full_image_epoch_timeout",
+                "line": loop.lineno,
+                "message": (
+                    f"This script may schedule up to {epochs} full training and validation epochs "
+                    f"at {image_size}-pixel image resolution before writing a submission "
+                    f"within a {execution_timeout_seconds}-second candidate limit. "
+                    "Matching candidates timed out after three epochs; early stopping "
+                    "does not guarantee an earlier exit. Shorten the training plan or "
+                    "reserve more whole-script time. This is a runtime "
+                    "risk advisory, not a static proof of timeout."
+                ),
+            }]
+    return []
+
+
+def _possible_per_epoch_tta_timeout_warnings(
+    tree: ast.AST, execution_timeout_seconds: int | None,
+) -> list[dict]:
+    """Warn about repeated full validation with two forwards per image."""
+    if (type(execution_timeout_seconds) is not int
+            or execution_timeout_seconds > 900
+            or not has_call(tree, "DataLoader")):
+        return []
+    epochs = literal_assignment(tree, "EPOCHS")
+    if type(epochs) is not int or epochs < 3:
+        return []
+    tta_functions = {
+        scope.name for scope in ast.walk(tree)
+        if isinstance(scope, ast.FunctionDef)
+        and "tta" in scope.name.lower()
+        and sum(isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "model"
+                for node in ast.walk(scope)) >= 2
+    }
+
+    def trains_on_full_loader(loop: ast.For) -> bool:
+        return any(
+            (isinstance(node, ast.For) and isinstance(node.iter, ast.Name)
+             and node.iter.id == "train_loader")
+            or (isinstance(node, ast.Call)
+                and any(isinstance(arg, ast.Name) and arg.id == "train_loader"
+                        for arg in node.args))
+            for node in ast.walk(loop)
+        )
+
+    def repeats_validation_forward(loop: ast.For) -> bool:
+        function_tta = any(
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in tta_functions
+            and any(isinstance(arg, ast.Name) and arg.id == "valid_loader"
+                    for arg in node.args)
+            for node in ast.walk(loop)
+        )
+        image_size = literal_assignment(tree, "IMG_SIZE")
+        inline_tta = (
+            type(image_size) is int and image_size >= 224
+            and has_call(tree, "Image.open")
+            and any(
+                isinstance(node, ast.For)
+                and isinstance(node.iter, ast.Name)
+                and node.iter.id in {"valid_loader", "validation_loader"}
+                and sum(isinstance(call, ast.Call)
+                        and isinstance(call.func, ast.Name)
+                        and call.func.id == "model"
+                        for call in ast.walk(node)) >= 2
+                for node in ast.walk(loop)
+            )
+        )
+        return function_tta or inline_tta
+
+    for scope in ast.walk(tree):
+        if not isinstance(scope, ast.FunctionDef):
+            continue
+        for loop in scope.body:
+            if (not isinstance(loop, ast.For)
+                    or not isinstance(loop.iter, ast.Call)
+                    or name(loop.iter.func) != "range"
+                    or len(loop.iter.args) != 1
+                    or not isinstance(loop.iter.args[0], ast.Name)
+                    or loop.iter.args[0].id != "EPOCHS"
+                    or not trains_on_full_loader(loop)
+                    or not repeats_validation_forward(loop)
+                    or not any(isinstance(node, ast.Call)
+                               and isinstance(node.func, ast.Attribute)
+                               and node.func.attr == "to_csv"
+                               and node.lineno > loop.end_lineno
+                               for node in ast.walk(scope))):
+                continue
+            return [{
+                "code": "possible_per_epoch_tta_timeout",
+                "line": loop.lineno,
+                "message": (
+                    f"This script plans {epochs} full training epochs and repeated "
+                    "validation with at least two model forward passes per image "
+                    f"before submission under a {execution_timeout_seconds}-second "
+                    "candidate limit. An observed Cassava candidate timed out after "
+                    "two epochs. Shorten or sample per-epoch validation, or budget "
+                    "the entire script. This is a runtime risk advisory."
+                ),
+            }]
+    return []
+
+
+def _possible_scheduler_prestep_warmup_warnings(tree: ast.AST) -> list[dict]:
+    """Flag LambdaLR warmup steps consumed before the matching optimizer steps."""
+    warnings = []
+
+    def calls(statement: ast.stmt) -> list[ast.Call]:
+        found = []
+        pending = [statement]
+        while pending:
+            current = pending.pop()
+            if current is not statement and isinstance(
+                current, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+            ):
+                continue
+            if isinstance(current, ast.Call):
+                found.append(current)
+            pending.extend(ast.iter_child_nodes(current))
+        return found
+
+    scopes = [tree] if isinstance(tree, ast.Module) else []
+    scopes.extend(node for node in ast.walk(tree)
+                  if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.If)))
+    for scope in scopes:
+        body = scope.body
+        for index, statement in enumerate(body):
+            if isinstance(statement, ast.Assign):
+                targets = statement.targets
+                value = statement.value
+            elif isinstance(statement, ast.AnnAssign):
+                targets = [statement.target]
+                value = statement.value
+            else:
+                continue
+            if not (isinstance(value, ast.Call)
+                    and name(value.func) in {"LambdaLR", "lr_scheduler.LambdaLR",
+                                                  "torch.optim.lr_scheduler.LambdaLR"}
+                    and value.args and name(value.args[0])):
+                continue
+            scheduler_names = {target.id for target in targets if isinstance(target, ast.Name)}
+            if len(scheduler_names) != 1:
+                continue
+            scheduler_name = next(iter(scheduler_names))
+            optimizer_name = name(value.args[0])
+            first_optimizer = None
+            for later in body[index + 1:]:
+                for call in calls(later):
+                    if name(call.func) == f"{optimizer_name}.step":
+                        position = (call.lineno, call.col_offset)
+                        if first_optimizer is None or position < first_optimizer:
+                            first_optimizer = position
+            for later in body[index + 1:]:
+                if not isinstance(later, (ast.For, ast.AsyncFor)):
+                    continue
+                warmup_range = later.iter
+                if (not isinstance(warmup_range, ast.Call) or name(warmup_range.func) != "range"
+                        or not any(isinstance(part, ast.Name) and "warmup" in part.id.lower()
+                                   for argument in warmup_range.args for part in ast.walk(argument))):
+                    continue
+                for call in calls(later):
+                    if name(call.func) != f"{scheduler_name}.step":
+                        continue
+                    position = (call.lineno, call.col_offset)
+                    if first_optimizer is None or position < first_optimizer:
+                        warnings.append({
+                            "code": "possible_scheduler_prestep_warmup",
+                            "line": call.lineno,
+                            "message": (
+                                "LambdaLR warmup steps run before an optimizer step after scheduler "
+                                "construction, consuming the warmup before the main training loop. "
+                                "Call optimizer.step() before scheduler.step() on each training step, "
+                                "or restore a matching optimizer and scheduler checkpoint."
+                            ),
+                        })
+                    break
+    return warnings
+
+
+def _possible_uncounted_probe_training_warnings(tree: ast.AST) -> list[dict]:
+    """Flag a training throughput probe whose weight updates are omitted from the step count."""
+    warnings = []
+
+    def calls(statement: ast.stmt) -> list[ast.Call]:
+        found = []
+        pending = [statement]
+        while pending:
+            current = pending.pop()
+            if current is not statement and isinstance(
+                    current, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                continue
+            if isinstance(current, ast.Call):
+                found.append(current)
+            pending.extend(ast.iter_child_nodes(current))
+        return found
+
+    scopes = [tree] if isinstance(tree, ast.Module) else []
+    scopes.extend(node for node in ast.walk(tree)
+                  if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.If)))
+    for scope in scopes:
+        body = scope.body
+        for index, statement in enumerate(body):
+            if not isinstance(statement, (ast.For, ast.AsyncFor)):
+                continue
+            iterator = statement.iter
+            if (not isinstance(iterator, ast.Call) or name(iterator.func) != "range"
+                    or not any(isinstance(part, ast.Name) and "probe" in part.id.lower()
+                               for argument in iterator.args for part in ast.walk(argument))):
+                continue
+            probe_steps = [call for call in calls(statement)
+                           if (method := name(call.func)) and method.endswith(".step")]
+            if len({name(call.func) for call in probe_steps}) != 1:
+                continue
+            optimizer_method = name(probe_steps[0].func)
+            optimizer_name = optimizer_method.removesuffix(".step")
+            if not optimizer_name or optimizer_name in {"scheduler", "lr_scheduler"}:
+                continue
+            after = body[index + 1:]
+            reset_index = next((offset for offset, later in enumerate(after)
+                                if isinstance(later, ast.Assign)
+                                and any(isinstance(target, ast.Name) and target.id == "step"
+                                        for target in later.targets)
+                                and isinstance(later.value, ast.Constant)
+                                and later.value.value == 0), None)
+            if reset_index is None:
+                continue
+            intervening = after[:reset_index + 1]
+            methods = {name(call.func) for later in intervening for call in calls(later)}
+            if ({"model.load_state_dict", f"{optimizer_name}.load_state_dict"}
+                    <= methods):
+                continue
+            main_loop = any(
+                isinstance(later, (ast.For, ast.AsyncFor, ast.While))
+                and any(isinstance(part, ast.Name) and part.id == "step"
+                        for part in ast.walk(later.iter if isinstance(later, (ast.For, ast.AsyncFor))
+                                             else later.test))
+                and any(name(call.func) == optimizer_method for call in calls(later))
+                for later in after[reset_index + 1:]
+            )
+            if main_loop:
+                warnings.append({
+                    "code": "possible_uncounted_probe_training",
+                    "line": probe_steps[0].lineno,
+                    "message": (
+                        "A throughput probe calls optimizer.step(), then resets the main training "
+                        "step count to zero without restoring the model and optimizer state. "
+                        "Count probe updates in the training budget, or restore both states before "
+                        "the main loop."
+                    ),
+                })
+    return warnings
+
+
+def _possible_single_test_prediction_broadcast_warnings(tree: ast.AST) -> list[dict]:
+    """Flag one test-image prediction copied to every submission row."""
+    warnings = []
+    scopes = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)]
+    scopes += [node for node in getattr(tree, "body", [])
+               if isinstance(node, ast.If) and isinstance(node.test, ast.Compare)
+               and isinstance(node.test.left, ast.Name) and node.test.left.id == "__name__"
+               and any(isinstance(part, ast.Constant) and part.value == "__main__"
+                       for part in node.test.comparators)]
+    for scope in scopes:
+        first_test_id = any(
+            isinstance(node, ast.Subscript)
+            and isinstance(node.slice, ast.Constant) and node.slice.value == 0
+            and isinstance(node.value, ast.Attribute) and node.value.attr == "iloc"
+            and isinstance(node.value.value, ast.Subscript)
+            and isinstance(node.value.value.slice, ast.Constant)
+            and node.value.value.slice.value in {"image_id", "id"}
+            for node in ast.walk(scope)
+        )
+        if not first_test_id:
+            continue
+        scalar_predictions = {
+            target.id for assignment in ast.walk(scope)
+            if isinstance(assignment, ast.Assign)
+            and isinstance(assignment.value, ast.Call)
+            and "predict" in (name(assignment.value.func) or "").lower()
+            for target in assignment.targets if isinstance(target, ast.Name)
+        }
+        for assignment in (node for node in ast.walk(scope) if isinstance(node, ast.Assign)):
+            if not (isinstance(assignment.value, ast.Name)
+                    and assignment.value.id in scalar_predictions):
+                continue
+            if any(isinstance(target, ast.Subscript)
+                   and isinstance(target.slice, ast.Constant)
+                   and target.slice.value == "label"
+                   for target in assignment.targets):
+                warnings.append({
+                    "code": "possible_single_test_prediction_broadcast",
+                    "line": assignment.lineno,
+                    "message": (
+                        "A prediction made from only the first test image is assigned "
+                        "to every submission label row. Predict each test image "
+                        "individually and preserve the sample-submission order."
+                    ),
+                })
+    return warnings
+
+
+def _possible_post_inference_fallback_overwrite_warnings(tree: ast.AST) -> list[dict]:
+    """Flag an unconditional empty-map submission write after a prediction write."""
+    def is_empty_mapping(expr: ast.AST) -> bool:
+        if isinstance(expr, ast.Dict):
+            return not expr.keys
+        if isinstance(expr, ast.Call):
+            return isinstance(expr.func, ast.Name) and expr.func.id == "dict" and not expr.args and not expr.keywords
+        if isinstance(expr, ast.IfExp) and isinstance(expr.test, ast.Constant):
+            if expr.test.value is True:
+                return is_empty_mapping(expr.body)
+            if expr.test.value is False:
+                return is_empty_mapping(expr.orelse)
+        return False
+
+    def submission_call(expr: ast.AST) -> ast.Call | None:
+        if (isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name)
+                and expr.func.id == "write_submission" and len(expr.args) == 1):
+            return expr
+        return None
+
+    scopes = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)]
+    scopes += [node for node in getattr(tree, "body", [])
+               if isinstance(node, ast.If) and isinstance(node.test, ast.Compare)
+               and isinstance(node.test.left, ast.Name) and node.test.left.id == "__name__"
+               and any(isinstance(part, ast.Constant) and part.value == "__main__"
+                       for part in node.test.comparators)]
+    warnings = []
+    for scope in scopes:
+        prior_prediction_write = False
+        for statement in scope.body:
+            direct_value = (statement.value if isinstance(statement, (ast.Expr, ast.Assign, ast.AnnAssign))
+                            else None)
+            direct_call = submission_call(direct_value) if direct_value is not None else None
+            if (prior_prediction_write and direct_call is not None
+                    and is_empty_mapping(direct_call.args[0])):
+                warnings.append({
+                    "code": "possible_post_inference_fallback_overwrite",
+                    "line": statement.lineno,
+                    "message": (
+                        "An unconditional fallback write_submission with an empty label map "
+                        "runs after a prediction-based submission write. It can overwrite "
+                        "model predictions with majority labels; keep the fallback only before "
+                        "inference or in an actual failure branch."
+                    ),
+                })
+            if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if any(submission_call(call) is not None and not is_empty_mapping(call.args[0])
+                   for call in ast.walk(statement) if isinstance(call, ast.Call)):
+                prior_prediction_write = True
+    return warnings
+
+
+def _possible_undefined_builder_call_warnings(tree: ast.AST) -> list[dict]:
+    """Warn on bare build helpers missing from a candidate's executed entrypoint."""
+    body = getattr(tree, "body", [])
+    if any(isinstance(node, ast.ImportFrom)
+           and any(alias.name == "*" for alias in node.names) for node in body):
+        return []
+    defined = set()
+    for node in body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            defined.add(node.name)
+        elif isinstance(node, ast.Import):
+            defined.update(alias.asname or alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            defined.update(alias.asname or alias.name for alias in node.names)
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                defined.update(target_names(target))
+        elif isinstance(node, ast.AnnAssign):
+            defined.update(target_names(node.target))
+
+    scopes = [node for node in body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+              and node.name == "main"]
+    scopes += [node for node in body
+               if isinstance(node, ast.If) and isinstance(node.test, ast.Compare)
+               and isinstance(node.test.left, ast.Name) and node.test.left.id == "__name__"
+               and any(isinstance(part, ast.Constant) and part.value == "__main__"
+                       for part in node.test.comparators)]
+    warnings = []
+    seen = set()
+    for scope in scopes:
+        local_names = set()
+        for node in ast.walk(scope):
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    local_names.update(target_names(target))
+            elif isinstance(node, (ast.AnnAssign, ast.For, ast.AsyncFor)):
+                local_names.update(target_names(node.target))
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node is not scope:
+                local_names.add(node.name)
+            elif isinstance(node, ast.Import):
+                local_names.update(alias.asname or alias.name.split(".")[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                local_names.update(alias.asname or alias.name for alias in node.names)
+
+        class EntryCalls(ast.NodeVisitor):
+            def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+                return
+
+            def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+                return
+
+            def visit_ClassDef(self, node: ast.ClassDef) -> None:
+                return
+
+            def visit_Call(self, node: ast.Call) -> None:
+                if isinstance(node.func, ast.Name):
+                    called = node.func.id
+                    if (called.startswith(("build_", "make_"))
+                            and called not in defined and called not in local_names
+                            and (node.lineno, called) not in seen):
+                        seen.add((node.lineno, called))
+                        warnings.append({
+                            "code": "possible_undefined_builder_call",
+                            "line": node.lineno,
+                            "name": called,
+                            "message": (
+                                f"The entrypoint calls {called}(), but this source has no "
+                                "matching definition, import, or assignment. This can raise "
+                                "NameError before training; verify the helper exists."
+                            ),
+                        })
+                self.generic_visit(node)
+
+        collector = EntryCalls()
+        for statement in scope.body:
+            collector.visit(statement)
+    return warnings
+
+
 def check_source(
     source: str,
     filename: str = "<candidate>",
     *,
     shared_memory_bytes: int | None = None,
+    candidate_memory_limit_bytes: int | None = None,
     execution_timeout_seconds: int | None = 3600,
     working_directory: str | os.PathLike[str] | None = None,
     available_modules: set[str] | None = None,
@@ -2952,6 +6257,7 @@ def check_source(
     resource_checker = SourceResourceChecker(tree, shared_memory_bytes)
     diagnostics = (
         resource_checker.diagnostics()
+        + SourceDenseCacheMemoryChecker(tree, candidate_memory_limit_bytes).diagnostics()
         + SourceGpuOOMChecker(tree, resource_checker).diagnostics()
         + SourceRuntimeBudgetChecker(
             tree, resource_checker, execution_timeout_seconds
@@ -2963,25 +6269,84 @@ def check_source(
         + (SourceCachedMetadataChecker(tree, working_directory).diagnostics()
            if working_directory is not None else [])
     )
+    warnings = (_possible_loader_unpack_warnings(tree)
+                + _possible_unbound_config_warnings(tree)
+                + _possible_missing_submission_writer_warnings(tree)
+                + _possible_module_name_typo_warnings(tree)
+                + _possible_call_arity_warnings(tree)
+                + _possible_cross_fold_index_warnings(tree)
+                + _possible_filename_float_warnings(tree)
+                + _possible_bfloat_numpy_warnings(tree)
+                + _possible_shallow_checkpoint_warnings(tree)
+                + _possible_petfinder_target_scale_warnings(tree)
+                + _possible_timm_convnext_img_size_warnings(tree)
+                + _possible_groupnorm_warnings(tree)
+                + _possible_convnext_base_gpu_oom_warnings(tree, resource_checker)
+                + _possible_persistent_loader_ram_oom_warnings(
+                    tree, resource_checker, candidate_memory_limit_bytes
+                )
+                + _possible_loader_factory_ram_oom_warnings(
+                    tree, resource_checker, candidate_memory_limit_bytes
+                )
+                + _possible_shared_loader_kwargs_ram_oom_warnings(
+                    tree, resource_checker, candidate_memory_limit_bytes
+                )
+                + _possible_capped_image_cache_ram_warnings(
+                    tree, resource_checker, candidate_memory_limit_bytes
+                )
+                + _possible_numpy_row_width_warnings(tree)
+                + _possible_image_cache_warnings(
+                    tree, resource_checker, candidate_memory_limit_bytes
+                )
+                + _possible_silent_checkpoint_shape_skip_warnings(tree)
+                + _possible_protected_home_path_warnings(tree)
+                + _possible_weighted_ce_bfloat16_warnings(tree)
+                + _possible_batched_crop_advanced_index_warnings(tree)
+                + _possible_cpu_adapter_preprocess_gap_warnings(tree)
+                + _possible_short_probe_epoch_budget_warnings(tree)
+                + _possible_post_training_timeout_warnings(tree, execution_timeout_seconds)
+                + _possible_cpu_fixture_in_main_warnings(tree)
+                + _possible_repeated_full_training_timeout_warnings(
+                    tree, execution_timeout_seconds)
+                + _possible_full_image_epoch_timeout_warnings(
+                    tree, execution_timeout_seconds)
+                + _possible_per_epoch_tta_timeout_warnings(
+                    tree, execution_timeout_seconds)
+                + _possible_scheduler_prestep_warmup_warnings(tree)
+                + _possible_uncounted_probe_training_warnings(tree)
+                + _possible_single_test_prediction_broadcast_warnings(tree)
+                + _possible_post_inference_fallback_overwrite_warnings(tree)
+                + _possible_undefined_builder_call_warnings(tree)
+                + _dynamic_dense_cache_warnings(tree, candidate_memory_limit_bytes))
     if diagnostics:
-        return {
+        result = {
             "status": "rejected",
             "admitted": False,
             "assurance": (
                 "bounded_resource_risk"
-                if all(item["code"] in {"dataloader_shm_risk", "gpu_oom_known_configuration", "gpu_runtime_budget_known_configuration"} for item in diagnostics)
+                if all(
+                    item["code"] in {
+                        "dataloader_shm_risk", "dense_cache_memory_risk",
+                        "gpu_oom_known_configuration", "gpu_runtime_budget_known_configuration",
+                    }
+                    for item in diagnostics
+                )
                 else "bounded_static_risk"
             ),
             "issues": [item["code"] for item in diagnostics],
             "diagnostics": diagnostics,
         }
-    return {
-        "status": "syntax_valid",
-        "admitted": True,
-        "assurance": "syntax_only",
-        "issues": [],
-        "diagnostics": [],
-    }
+    else:
+        result = {
+            "status": "syntax_valid",
+            "admitted": True,
+            "assurance": "syntax_only",
+            "issues": [],
+            "diagnostics": [],
+        }
+    if warnings:
+        result["warnings"] = warnings
+    return result
 
 
 class NodeValidator:

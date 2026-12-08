@@ -103,6 +103,24 @@ def test_changed_inputs_cannot_receive_full_pass(tmp_path, monkeypatch, input_in
     assert final.report is None
 
 
+def test_changed_symlinked_source_cannot_receive_full_pass(tmp_path, monkeypatch) -> None:
+    manifest, source, _ = _manifest(tmp_path)
+    external_source = tmp_path / "shared_adapter.py"
+    external_source.write_bytes(source.read_bytes())
+    source.unlink()
+    source.symlink_to(external_source)
+
+    def run(self, *, static_result=None):
+        external_source.write_text("class CandidateAdapter:\n    pass\n")
+        return _report(self, static_result)
+
+    monkeypatch.setattr(PreflightRunner, "run", run)
+    final = submit(manifest).completion.result(timeout=5)
+    assert final.status == "INCONCLUSIVE"
+    assert final.error["code"] == "INPUT_CHANGED"
+    assert final.report is None
+
+
 def test_static_rejection_is_terminal_and_never_starts_workers(tmp_path, monkeypatch) -> None:
     manifest, source, _ = _manifest(tmp_path)
     source.write_text("def broken syntax(\n")
@@ -118,6 +136,36 @@ def test_static_rejection_is_terminal_and_never_starts_workers(tmp_path, monkeyp
     assert submission.completion.done()
     assert submission.poll() is submission.initial
     assert [s.name for s in submission.initial.report.stages] == ["static_source"]
+
+
+def test_guarded_device_selection_allows_cpu_check_but_requires_gpu_canary(
+    tmp_path: Path,
+) -> None:
+    manifest, source, _ = _manifest(tmp_path)
+    source.write_text(source.read_text() + """
+
+def run_training():
+    return "cuda" if torch.cuda.is_available() else "cpu"
+
+if __name__ == "__main__":
+    run_training()
+""")
+    raw = yaml.safe_load(manifest.read_text())
+    raw["scenarios"]["cpu_epochs"] = 2
+    raw["scenarios"]["train_batch_sizes"] = [2]
+    manifest.write_text(yaml.safe_dump(raw))
+
+    submission = submit(manifest)
+    assert submission.initial.status == "STATIC_PASS"
+    final = submission.completion.result(timeout=60)
+    assert final.status == "FULL_PASS"
+    assert final.report is not None and final.report.gpu_check_required
+    assert any(
+        item.code == "GPU003" and item.classification.value == "risk"
+        for item in final.report.diagnostics
+    )
+    cpu = next(stage for stage in final.report.stages if stage.name == "cpu_training")
+    assert all(item["epochs"] == 2 for item in cpu.evidence["scenarios"])
 
 
 def test_inputs_changed_during_static_check_prevent_workflow(tmp_path, monkeypatch) -> None:

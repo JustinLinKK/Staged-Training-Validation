@@ -79,6 +79,8 @@ def submit(manifest_path: str | Path) -> PreflightSubmission:
     except OSError as exc:
         raise ManifestError(str(exc)) from exc
     manifest = load_manifest(path)
+    if manifest.scenarios.cpu_epochs != 2:
+        raise ManifestError("speculative checks require exactly two CPU training epochs")
     try:
         runner = PreflightRunner(manifest, use_cache=False)
     except ProfileError as exc:

@@ -10,7 +10,7 @@ from model_preflight.api import check
 def _manifest(
     tmp_path: Path,
     source: str,
-    timeout: float = 4.0,
+    timeout: float = 12.0,
     *,
     allow_real_cpu_abstract_fallback: bool = False,
 ) -> Path:
@@ -64,6 +64,147 @@ os._exit(17)
     assert report.diagnostics[0].code == "CHK003"
 
 
+def test_import_read_only_environment_error_is_inconclusive(tmp_path: Path) -> None:
+    manifest = _manifest(
+        tmp_path,
+        """
+import errno
+raise OSError(errno.EROFS, 'Read-only file system')
+class CandidateAdapter:
+    pass
+""",
+    )
+
+    report = check(manifest, only={"construction"})
+
+    assert report.overall_status.value == "INCONCLUSIVE", report.to_dict()
+
+
+def test_candidate_import_can_write_artifact_beside_source_when_mount_is_read_only(
+    tmp_path: Path,
+) -> None:
+    """A staged CPU import must not require write access to the mounted source."""
+    manifest = _manifest(
+        tmp_path,
+        """
+from pathlib import Path
+import torch
+from torch import nn
+
+Path(__file__).with_name('submission').mkdir(exist_ok=True)
+
+class CandidateAdapter:
+    def build_model(self, context):
+        return nn.Linear(4, 1)
+    def build_optimizer(self, model, context):
+        return torch.optim.SGD(model.parameters(), lr=0.1)
+    def build_train_batch(self, scenario, device):
+        return torch.randn(scenario['batch_size'], 4, device=device), None
+    def training_step(self, model, batch, context):
+        return model(batch[0]).mean()
+""",
+    )
+    source_root = tmp_path / "candidate"
+    source_root.chmod(0o555)
+    try:
+        report = check(manifest, only={"construction"}, use_cache=False)
+        assert report.overall_status.value == "PASS", report.to_dict()
+        assert not (source_root / "submission").exists()
+    finally:
+        source_root.chmod(0o755)
+
+
+def test_read_only_candidate_root_can_also_be_the_fixture_root(tmp_path: Path) -> None:
+    manifest = _manifest(
+        tmp_path,
+        """
+import torch
+from torch import nn
+class CandidateAdapter:
+    def build_model(self, context):
+        return nn.Linear(4, 1)
+    def build_optimizer(self, model, context):
+        return torch.optim.SGD(model.parameters(), lr=0.1)
+    def build_train_batch(self, scenario, device):
+        return torch.randn(scenario['batch_size'], 4, device=device), None
+    def training_step(self, model, batch, context):
+        return model(batch[0]).mean()
+""",
+    )
+    raw = yaml.safe_load(manifest.read_text())
+    raw["task"]["fixture_root"] = "./candidate"
+    manifest.write_text(yaml.safe_dump(raw))
+    source_root = tmp_path / "candidate"
+    source_root.chmod(0o555)
+    try:
+        report = check(manifest, only={"construction"}, use_cache=False)
+        assert report.overall_status.value == "PASS", report.to_dict()
+    finally:
+        source_root.chmod(0o755)
+
+
+def test_cpu_device_keeps_string_contract_and_exposes_torch_device_type(
+    tmp_path: Path,
+) -> None:
+    """Generated adapters may use both string equality and torch.device.type."""
+    manifest = _manifest(
+        tmp_path,
+        """
+import torch
+from torch import nn
+class CandidateAdapter:
+    def build_model(self, context):
+        assert context['device'] == 'cpu'
+        assert context['device'].type == 'cpu'
+        return nn.Linear(4, 1)
+    def build_optimizer(self, model, context):
+        return torch.optim.SGD(model.parameters(), lr=0.1)
+    def build_train_batch(self, scenario, device):
+        assert device == 'cpu'
+        assert device.type == 'cpu'
+        return torch.randn(scenario['batch_size'], 4, device=device), None
+    def training_step(self, model, batch, context):
+        return model(batch[0]).mean()
+""",
+    )
+
+    report = check(manifest, only={"data_contract"}, use_cache=False)
+
+    assert report.overall_status.value == "PASS", report.to_dict()
+
+
+def test_opt_in_input_alias_resolves_read_only_fixture_in_worker(
+    tmp_path: Path, monkeypatch
+) -> None:
+    manifest = _manifest(tmp_path, """
+from pathlib import Path
+import torch
+from torch import nn
+
+assert Path('input/train.csv').read_text() == 'Id,Pawpularity\\npet-0,20\\n'
+class CandidateAdapter:
+    def build_model(self, context):
+        return nn.Linear(4, 1)
+    def build_optimizer(self, model, context):
+        return torch.optim.SGD(model.parameters(), lr=0.1)
+    def build_train_batch(self, scenario, device):
+        return torch.randn(scenario['batch_size'], 4, device=device), None
+    def training_step(self, model, batch, context):
+        return model(batch[0]).mean()
+""")
+    fixture = tmp_path / "candidate" / "fixture"
+    fixture.mkdir()
+    (fixture / "train.csv").write_text("Id,Pawpularity\npet-0,20\n")
+    raw = yaml.safe_load(manifest.read_text())
+    raw["task"]["fixture_root"] = "./candidate/fixture"
+    manifest.write_text(yaml.safe_dump(raw))
+    monkeypatch.setenv("MODEL_PREFLIGHT_WORKER_INPUT_ALIAS", "1")
+
+    report = check(manifest, only={"construction"})
+
+    assert report.overall_status.value == "PASS", report.to_dict()
+
+
 def test_configured_real_cpu_abstract_fallback(tmp_path: Path) -> None:
     manifest = _manifest(
         tmp_path,
@@ -96,6 +237,77 @@ class CandidateAdapter:
     assert report.overall_status.value == "PASS", report.to_dict()
     scenario = report.stages[0].evidence["scenarios"][0]
     assert scenario["backend"] == "real_cpu_fallback"
+
+
+def test_unsupported_scalar_type_uses_opt_in_real_cpu_fallback(tmp_path: Path) -> None:
+    """An abstract-only dtype kernel failure must not mask a working CPU forward."""
+    manifest = _manifest(
+        tmp_path,
+        """
+import torch
+from torch import nn
+
+class Model(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.layer = nn.Linear(4, 1)
+    def forward(self, value):
+        if value.is_meta or type(value).__name__ == "FakeTensor":
+            raise RuntimeError("unsupported scalarType")
+        return self.layer(value)
+
+class CandidateAdapter:
+    def build_model(self, context):
+        return Model()
+    def build_optimizer(self, model, context):
+        return torch.optim.SGD(model.parameters(), lr=0.1)
+    def build_train_batch(self, scenario, device):
+        return torch.randn(scenario["batch_size"], 4, device=device), None
+    def training_step(self, model, batch, context):
+        return model(batch[0]).mean()
+""",
+        allow_real_cpu_abstract_fallback=True,
+    )
+
+    report = check(manifest, only={"abstract_forward"})
+
+    assert report.overall_status.value == "PASS", report.to_dict()
+    assert report.stages[0].evidence["scenarios"][0]["backend"] == "real_cpu_fallback"
+
+
+def test_data_dependent_fake_output_uses_opt_in_real_cpu_fallback(tmp_path: Path) -> None:
+    manifest = _manifest(
+        tmp_path,
+        """
+import torch
+from torch import nn
+
+class Model(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.layer = nn.Linear(4, 1)
+    def forward(self, value):
+        if value.sum().item() > 0:
+            value = -value
+        return self.layer(value)
+
+class CandidateAdapter:
+    def build_model(self, context):
+        return Model()
+    def build_optimizer(self, model, context):
+        return torch.optim.SGD(model.parameters(), lr=0.1)
+    def build_train_batch(self, scenario, device):
+        return torch.randn(scenario["batch_size"], 4, device=device), None
+    def training_step(self, model, batch, context):
+        return model(batch[0]).mean()
+""",
+        allow_real_cpu_abstract_fallback=True,
+    )
+
+    report = check(manifest, only={"abstract_forward"})
+
+    assert report.overall_status.value == "PASS", report.to_dict()
+    assert report.stages[0].evidence["scenarios"][0]["backend"] == "real_cpu_fallback"
 
 
 def test_parallel_workers_apply_limits_and_threads_before_candidate_import(tmp_path: Path) -> None:

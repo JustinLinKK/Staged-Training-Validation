@@ -1,0 +1,9 @@
+schema_version: 1
+vendor: nvidia
+name: A10G-23028MiB
+architecture: ampere
+compute_capability: "8.6"
+vram_bytes: 24146608128
+native_training_dtypes: [fp32, fp16, bf16, tf32]
+unsupported_features: [fp8, nvfp4, transformer_engine]
+notes: A10G-1 reported 23028 MiB through nvidia-smi on 2026-10-20; GPU-only kernels still need a target-GPU canary.

@@ -56,10 +56,10 @@ def _timm_available(monkeypatch):
     """Keep GPU-fingerprint cases independent of optional local packages."""
     original_find_spec = importlib.util.find_spec
 
-    def find_spec(module):
+    def find_spec(module, *args, **kwargs):
         if module == "timm":
             return importlib.machinery.ModuleSpec("timm", loader=None)
-        return original_find_spec(module)
+        return original_find_spec(module, *args, **kwargs)
 
     monkeypatch.setattr(importlib.util, "find_spec", find_spec)
 
@@ -94,3 +94,27 @@ def test_does_not_reject_large_memory_gpu_from_oom_fingerprint(monkeypatch):
     report = check_source(SOURCE, shared_memory_bytes=2 * 1024**3)
 
     assert report["admitted"] is True
+
+
+def test_warns_on_direct_convnext_base_observed_oom_shape_without_blocking():
+    source = '''
+import timm
+from torch.utils.data import DataLoader
+from torchvision import transforms
+IMAGE_SIZE = 384
+transform = transforms.Resize((IMAGE_SIZE, IMAGE_SIZE))
+def run_training(dataset):
+    batch_size = 64
+    loader = DataLoader(dataset, batch_size=batch_size, shuffle=True)
+    model = timm.create_model("convnext_base", pretrained=True, num_classes=0)
+    for images in loader:
+        model(images).sum().backward()
+'''
+    report = check_source(source, available_modules={"timm", "torch", "torchvision"})
+    assert report["admitted"] is True
+    assert any(w["code"] == "possible_convnext_base_gpu_oom" for w in report.get("warnings", []))
+    for modified in (source.replace("batch_size = 64", "batch_size = 16"),
+                     source.replace("IMAGE_SIZE = 384", "IMAGE_SIZE = 224"),
+                     source.replace('"convnext_base"', '"convnext_tiny"')):
+        report = check_source(modified, available_modules={"timm", "torch", "torchvision"})
+        assert not any(w["code"] == "possible_convnext_base_gpu_oom" for w in report.get("warnings", []))

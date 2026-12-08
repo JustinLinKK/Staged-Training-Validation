@@ -78,6 +78,16 @@ def test_events_invalid_manifest_has_no_provisional_admission(tmp_path, capsys) 
     assert capsys.readouterr().out == ""
 
 
+def test_events_refuse_one_cpu_epoch_before_provisional_admission(tmp_path, capsys) -> None:
+    raw = yaml.safe_load((FIXTURES / "valid.yaml").read_text())
+    raw["candidate"]["root"] = str(FIXTURES / "valid_candidate")
+    raw["scenarios"]["cpu_epochs"] = 1
+    manifest = tmp_path / "preflight.yaml"
+    manifest.write_text(yaml.safe_dump(raw))
+    assert main(["check", str(manifest), "--format", "events"]) == 30
+    assert capsys.readouterr().out == ""
+
+
 def test_static_rejection_emits_only_terminal_event(tmp_path, capsys) -> None:
     candidate = tmp_path / "candidate"
     candidate.mkdir()

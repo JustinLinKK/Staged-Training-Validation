@@ -40,10 +40,10 @@ for arch, seed in jobs:
 def _timm_available(monkeypatch):
     original_find_spec = importlib.util.find_spec
 
-    def find_spec(module):
+    def find_spec(module, package=None):
         if module == "timm":
             return importlib.machinery.ModuleSpec("timm", loader=None)
-        return original_find_spec(module)
+        return original_find_spec(module, package)
 
     monkeypatch.setattr(importlib.util, "find_spec", find_spec)
 

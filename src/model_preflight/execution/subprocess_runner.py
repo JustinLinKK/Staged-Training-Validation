@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -21,6 +23,63 @@ from model_preflight.manifest.models import ExecutionConfig
 from model_preflight.reporting.stacktrace import compact_stacktrace
 
 _SECRET_FRAGMENTS = ("TOKEN", "SECRET", "PASSWORD", "CREDENTIAL", "API_KEY", "AUTH")
+_MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024
+_MAX_SNAPSHOT_FILES = 2000
+
+
+def _worker_manifest_with_writable_source(
+    manifest: dict[str, Any], temp_dir: Path,
+) -> dict[str, Any]:
+    """Move only a read-only candidate into disposable writable worker space."""
+    source = Path(manifest["candidate"]["root"]).resolve()
+    if os.access(source, os.W_OK) and not os.statvfs(source).f_flag & os.ST_RDONLY:
+        return manifest
+    fixture_name = manifest["task"].get("fixture_root")
+    fixture = Path(fixture_name).resolve() if fixture_name else None
+    fixture_relative = (
+        fixture.relative_to(source)
+        if fixture is not None and fixture.is_relative_to(source)
+        else None
+    )
+    count = size = 0
+
+    def skip_fixture(directory: str, names: list[str]) -> set[str]:
+        if fixture_relative and Path(directory).resolve() == fixture.parent:
+            return {fixture.name}
+        return set()
+
+    for directory, dirs, files in os.walk(source, followlinks=False):
+        ignored = skip_fixture(directory, dirs + files)
+        dirs[:] = [name for name in dirs if name not in ignored]
+        for name in files:
+            if name in ignored:
+                continue
+            path = Path(directory) / name
+            if path.is_symlink():
+                continue
+            count += 1
+            size += path.stat().st_size
+            if count > _MAX_SNAPSHOT_FILES or size > _MAX_SNAPSHOT_BYTES:
+                raise ValueError("read-only candidate source exceeds the writable snapshot limit")
+
+    clone = temp_dir / "candidate"
+    shutil.copytree(source, clone, symlinks=True, ignore=skip_fixture)
+    for directory, _dirs, files in os.walk(clone, followlinks=False):
+        path = Path(directory)
+        path.chmod(path.stat().st_mode | stat.S_IWUSR)
+        for name in files:
+            child = path / name
+            if not child.is_symlink():
+                child.chmod(child.stat().st_mode | stat.S_IWUSR)
+    worker_manifest = {**manifest, "candidate": {**manifest["candidate"], "root": str(clone)}}
+    if fixture_relative is not None and fixture_relative != Path("."):
+        copied_fixture = clone / fixture_relative
+        copied_fixture.parent.mkdir(parents=True, exist_ok=True)
+        copied_fixture.symlink_to(fixture, target_is_directory=True)
+        worker_manifest["task"] = {**manifest["task"], "fixture_root": str(copied_fixture)}
+    elif fixture_relative == Path("."):
+        worker_manifest["task"] = {**manifest["task"], "fixture_root": str(clone)}
+    return worker_manifest
 
 
 def _safe_environment(
@@ -94,6 +153,35 @@ class SubprocessRunner:
         with tempfile.TemporaryDirectory(prefix="model-preflight-") as temp_name:
             temp_dir = Path(temp_name)
             (temp_dir / "cache").mkdir()
+            try:
+                worker_manifest = _worker_manifest_with_writable_source(
+                    request.manifest, temp_dir,
+                )
+            except (OSError, ValueError) as exc:
+                diagnostic = _diagnostic(
+                    stage=request.stage,
+                    code="CHK001",
+                    message=f"cannot prepare a writable candidate snapshot: {exc}",
+                    classification=Classification.INCONCLUSIVE,
+                    exception_type=type(exc).__name__,
+                )
+                return StageResult(
+                    name=request.stage,
+                    status=StageStatus.INCONCLUSIVE,
+                    duration_seconds=time.monotonic() - started,
+                    diagnostics=[diagnostic],
+                    evidence={"termination_cause": "candidate_snapshot"},
+                )
+            if os.environ.get("MODEL_PREFLIGHT_WORKER_INPUT_ALIAS") == "1":
+                candidate = Path(request.manifest["candidate"]["root"]).resolve()
+                fixture_name = request.manifest["task"].get("fixture_root")
+                fixture = Path(fixture_name).resolve() if fixture_name else None
+                if (
+                    fixture is None or not fixture.is_dir()
+                    or not fixture.is_relative_to(candidate)
+                ):
+                    raise ValueError("input alias requires a fixture within the candidate root")
+                (temp_dir / "input").symlink_to(fixture, target_is_directory=True)
             command = [sys.executable, "-m", "model_preflight.execution.worker_main"]
 
             environment = _safe_environment(
@@ -113,6 +201,7 @@ class SubprocessRunner:
             )
             payload = json.dumps({
                 **request.to_dict(),
+                "manifest": worker_manifest,
                 "resource_limits": {
                     "timeout_seconds": timeout_seconds * self.execution.cpu_threads,
                     "memory_mb": self.execution.maximum_cpu_memory_mb,

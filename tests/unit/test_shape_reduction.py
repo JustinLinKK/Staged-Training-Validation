@@ -1,4 +1,6 @@
 import json
+import subprocess
+import sys
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -16,7 +18,7 @@ from model_preflight.execution.worker_main import _run
 from model_preflight.execution.worker_protocol import WorkerRequest
 from model_preflight.manifest import load_manifest
 from model_preflight.manifest.models import ShapeReductionConfig
-from scripts.shape_reduction_corpus import architecture_cases, audit_cases
+from scripts.shape_reduction_corpus import ADAPTER, HEADER, architecture_cases, audit_cases
 from scripts.shape_reduction_corpus import manifest as audit_manifest
 
 SETTINGS = {"mode": "auto", "width_factor": 0.5, "minimum_width": 16}
@@ -57,6 +59,18 @@ def reduce(adapter: Adapter) -> tuple[Any, dict[str, Any]]:
     return model, evidence
 
 
+def test_cold_worker_optimizer_import_does_not_run_under_meta_device() -> None:
+    result = subprocess.run(
+        [
+            sys.executable, "-m", "pytest", "-q",
+            str(Path(__file__))
+            + "::test_same_shape_metadata_difference_preserves_boundary_and_reduces_hidden_layer",
+        ],
+        capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def test_linear_norm_coupling_preserves_values_names_rng_and_external_shape() -> None:
     adapter = Adapter(mlp)
     model = adapter.build_model({})
@@ -78,6 +92,511 @@ def test_linear_norm_coupling_preserves_values_names_rng_and_external_shape() ->
         id(p) for p in model.parameters()
     }
     optimizer.step()
+
+
+def test_parameter_free_adapter_owned_loss_is_reduced_after_workflow_graph_check() -> None:
+    class LossAdapter(Adapter):
+        def __init__(self) -> None:
+            super().__init__(mlp)
+            self.criterion = nn.MSELoss()
+
+        def training_step(self, model: Any, batch: Any, context: Any) -> Any:
+            output = model(batch[0])
+            return self.criterion(output, torch.zeros_like(output))
+
+    model, evidence = reduce(LossAdapter())
+    assert evidence["applied"] is True, evidence
+    assert evidence["reduced_parameter_count"] < evidence["original_parameter_count"]
+    assert model[0].out_features == 32
+
+
+def test_transient_parameter_free_loss_is_reduced_after_workflow_graph_check() -> None:
+    class LossAdapter(Adapter):
+        def training_step(self, model: Any, batch: Any, context: Any) -> Any:
+            output = model(batch[0])
+            return nn.MSELoss()(output, torch.zeros_like(output))
+
+    model, evidence = reduce(LossAdapter(mlp))
+    assert evidence["applied"] is True, evidence.get("reason")
+    assert evidence["reduced_parameter_count"] < evidence["original_parameter_count"]
+    assert model[0].out_features == 32
+
+
+def test_transient_multiloss_wrapper_is_reduced_after_workflow_graph_check() -> None:
+    class CombinedLoss(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.reg = nn.SmoothL1Loss(beta=0.1)
+            self.ce = nn.CrossEntropyLoss(label_smoothing=0.05)
+            self.bce = nn.BCEWithLogitsLoss()
+
+        def forward(self, output: torch.Tensor, classes: torch.Tensor) -> torch.Tensor:
+            return (
+                self.reg(output, torch.zeros_like(output))
+                + 0.3 * self.ce(output, classes)
+                + 0.1 * self.bce(output, torch.zeros_like(output))
+            )
+
+    class LossAdapter(Adapter):
+        def training_step(self, model: Any, batch: Any, context: Any) -> Any:
+            return CombinedLoss()(model(batch[0]), batch[1])
+
+    model, evidence = reduce(LossAdapter(mlp))
+    assert evidence["applied"] is True, evidence.get("reason")
+    assert evidence["reduced_parameter_count"] < evidence["original_parameter_count"]
+
+
+def test_transient_parameterized_loss_keeps_original_model() -> None:
+    class WeightedLoss(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.scale = nn.Parameter(torch.ones(()))
+            self.reg = nn.MSELoss()
+
+        def forward(self, output: torch.Tensor) -> torch.Tensor:
+            return self.scale * self.reg(output, torch.zeros_like(output))
+
+    class LossAdapter(Adapter):
+        def training_step(self, model: Any, batch: Any, context: Any) -> Any:
+            return WeightedLoss()(model(batch[0]))
+
+    model, evidence = reduce(LossAdapter(mlp))
+    assert evidence["applied"] is False
+    assert model[0].out_features == 64
+
+
+def test_input_only_target_scaling_does_not_block_width_reduction() -> None:
+    class ScaledTargetAdapter(Adapter):
+        def training_step(self, model: Any, batch: Any, context: Any) -> Any:
+            return nn.functional.mse_loss(model(batch[0]), batch[0][:, :2] / 100.0)
+
+    model, evidence = reduce(ScaledTargetAdapter(mlp))
+    assert evidence["applied"] is True, evidence.get("reason")
+    assert model[0].out_features == 32
+
+
+def test_model_output_scaling_still_blocks_width_reduction() -> None:
+    class ScaledOutputAdapter(Adapter):
+        def training_step(self, model: Any, batch: Any, context: Any) -> Any:
+            return nn.functional.mse_loss(model(batch[0]) / 100.0, batch[0][:, :2])
+
+    model, evidence = reduce(ScaledOutputAdapter(mlp))
+    assert evidence["applied"] is False
+    assert evidence["reason"] == "numerically_sensitive_operation:truediv"
+    assert model[0].out_features == 64
+
+
+def test_parameterized_adapter_owned_loss_keeps_original_model() -> None:
+    class WeightedLoss(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.scale = nn.Parameter(torch.ones(()))
+
+        def forward(self, output: torch.Tensor) -> torch.Tensor:
+            return (output.square() * self.scale).mean()
+
+    class LossAdapter(Adapter):
+        def __init__(self) -> None:
+            super().__init__(mlp)
+            self.criterion = WeightedLoss()
+
+        def training_step(self, model: Any, batch: Any, context: Any) -> Any:
+            return self.criterion(model(batch[0]))
+
+    model, evidence = reduce(LossAdapter())
+    assert evidence["applied"] is False
+    assert evidence["reason"] == "adapter_owned_module"
+    assert model[0].out_features == 64
+
+
+def test_equal_shape_gated_multiplication_pins_gate_but_reduces_independent_hidden_layers() -> None:
+    class GatedModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.project = nn.Sequential(nn.Linear(8, 64), nn.ReLU(), nn.Linear(64, 32))
+            self.gate = nn.Sequential(nn.Linear(8, 32), nn.Sigmoid())
+            self.head = nn.Sequential(nn.Linear(32, 64), nn.ReLU(), nn.Linear(64, 2))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            projected = self.project(x)
+            gated = self.gate(x) * projected
+            return self.head(gated)
+
+    model, evidence = reduce(Adapter(GatedModel))
+    assert evidence["applied"] is True, evidence.get("reason", evidence)
+    assert model.project[0].out_features == 32
+    assert model.project[2].out_features == model.gate[0].out_features == 32
+    assert model.head[0].in_features == 32
+    assert model.head[0].out_features == 32
+    assert model(torch.randn(2, 8)).shape == (2, 2)
+
+
+def test_unit_complement_of_gate_pins_gate_but_reduces_downstream_hidden_layer() -> None:
+    class ComplementGate(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.gate = nn.Sequential(nn.Linear(8, 32), nn.Sigmoid())
+            self.head = nn.Sequential(nn.Linear(32, 64), nn.ReLU(), nn.Linear(64, 2))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.head(1.0 - self.gate(x))
+
+    model, evidence = reduce(Adapter(ComplementGate))
+    assert evidence["applied"] is True, evidence.get("reason", evidence)
+    assert model.gate[0].out_features == model.head[0].in_features == 32
+    assert model.head[0].out_features == 32
+    assert model(torch.randn(2, 8)).shape == (2, 2)
+
+
+def test_same_shape_metadata_difference_preserves_boundary_and_reduces_hidden_layer() -> None:
+    class MetadataDifference(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.positive = nn.Linear(8, 8)
+            self.negative = nn.Linear(8, 8)
+            self.head = nn.Sequential(
+                nn.Linear(8, 64), nn.LayerNorm(64), nn.ReLU(), nn.Linear(64, 2)
+            )
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.head(self.positive(x) - self.negative(x))
+
+    model, evidence = reduce(Adapter(MetadataDifference))
+    assert evidence["applied"] is True, evidence.get("reason", evidence)
+    assert model.head[0].in_features == 8
+    assert model.head[0].out_features == model.head[1].normalized_shape[0] == 32
+    assert model.head[-1].in_features == 32
+    adapter = Adapter(MetadataDifference)
+    loss = adapter.training_step(model, adapter.build_train_batch({}, "cpu"), {})
+    loss.backward()
+    assert model.head[0].weight.grad is not None
+
+
+def test_finite_scalar_output_scale_pins_output_without_blocking_hidden_reduction() -> None:
+    class ScaledScore(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.head = nn.Sequential(nn.Linear(8, 64), nn.ReLU(), nn.Linear(64, 2))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return torch.sigmoid(self.head(x)) * 100.0
+
+    model, evidence = reduce(Adapter(ScaledScore))
+    assert evidence["applied"] is True, evidence.get("reason", evidence)
+    assert model.head[0].out_features == 32
+    assert model.head[2].out_features == 2
+    assert model(torch.randn(2, 8)).shape == (2, 2)
+
+
+def test_extreme_scalar_output_scale_retains_original_model() -> None:
+    class ExtremeScale(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.head = nn.Sequential(nn.Linear(8, 64), nn.ReLU(), nn.Linear(64, 2))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.head(x) * 1e30
+
+    model, evidence = reduce(Adapter(ExtremeScale))
+    assert evidence["applied"] is False
+    assert evidence["reason"] == "extreme_scalar_multiplication"
+    assert model.head[0].out_features == 64
+
+
+@pytest.mark.parametrize(
+    ("backbone_name", "image_size"),
+    [("resnet18", 64), ("efficientnet_b0", 64), ("swin_tiny_patch4_window7_224", 224)],
+)
+def test_timm_backbone_with_reducible_head_reports_actual_width(
+    backbone_name: str, image_size: int,
+) -> None:
+    timm = pytest.importorskip("timm")
+
+    def model_factory() -> nn.Module:
+        backbone = timm.create_model(backbone_name, pretrained=False, num_classes=0)
+        return nn.Sequential(
+            backbone,
+            nn.Linear(backbone.num_features, 64),
+            nn.ReLU(),
+            nn.Linear(64, 2),
+        )
+
+    adapter = Adapter(model_factory, (3, image_size, image_size))
+    model = adapter.build_model({})
+    backbone_parameters = {name: id(value) for name, value in model[0].named_parameters()}
+    evidence = reduce_model(model, adapter, {"scenario": {}, "device": "cpu"}, SETTINGS)
+    assert evidence["applied"], evidence.get("reason")
+    assert evidence["reduced_parameter_count"] < evidence["original_parameter_count"]
+    assert model[1].out_features == model[3].in_features == 32
+    assert {name: id(value) for name, value in model[0].named_parameters()} == backbone_parameters
+
+
+def test_timm_backbone_with_non_feature_output_falls_back_unchanged() -> None:
+    timm = pytest.importorskip("timm")
+
+    def model_factory() -> nn.Module:
+        return nn.Sequential(
+            timm.create_model("resnet18", pretrained=False, num_classes=2),
+            nn.Linear(2, 64),
+            nn.ReLU(),
+            nn.Linear(64, 2),
+        )
+
+    model, evidence = reduce(Adapter(model_factory, (3, 64, 64)))
+    assert not evidence["applied"]
+    assert evidence["reason"] == "unsupported_timm_output"
+    assert evidence["reduced_parameter_count"] == evidence["original_parameter_count"]
+    assert model[1].out_features == model[3].in_features == 64
+
+
+def test_pretrained_timm_weights_are_not_loaded_into_disposable_meta_probe(monkeypatch) -> None:
+    timm = pytest.importorskip("timm")
+    original_create_model = timm.create_model
+    calls: list[tuple[str, bool]] = []
+
+    def create_model(name: str, *, pretrained: bool, **kwargs: Any) -> nn.Module:
+        device = torch.empty(0).device.type
+        calls.append((device, pretrained))
+        if device == "meta" and pretrained:
+            raise RuntimeError("Tensor.item() cannot be called on meta tensors")
+        return original_create_model(name, pretrained=False, **kwargs)
+
+    monkeypatch.setattr(timm, "create_model", create_model)
+
+    def model_factory() -> nn.Module:
+        backbone = timm.create_model("efficientnet_b0", pretrained=True, num_classes=0)
+        return nn.Sequential(
+            backbone, nn.Linear(backbone.num_features, 64), nn.ReLU(), nn.Linear(64, 2),
+        )
+
+    model, evidence = reduce(Adapter(model_factory, (3, 64, 64)))
+    assert evidence["applied"], evidence.get("reason")
+    assert evidence["reduced_parameter_count"] < evidence["original_parameter_count"]
+    assert ("cpu", True) in calls
+    assert ("meta", False) in calls
+    assert ("meta", True) not in calls
+    assert timm.create_model is create_model
+
+
+def test_meta_probe_allows_cpu_random_fixture_transform() -> None:
+    class RandomTransformAdapter(Adapter):
+        def build_train_batch(self, scenario: Any, device: str) -> Any:
+            torch.empty(1).uniform_(0, 1).item()  # torchvision's random-crop pattern
+            return super().build_train_batch(scenario, device)
+
+        build_validation_batch = build_train_batch
+
+    model, evidence = reduce(RandomTransformAdapter(mlp))
+    assert evidence["applied"], evidence.get("reason")
+    assert evidence["reduced_parameter_count"] < evidence["original_parameter_count"]
+
+
+class TwoInputFloatModel(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.image = nn.Linear(8, 16)
+        self.meta_branch = nn.Sequential(nn.Linear(4, 64), nn.ReLU(), nn.Linear(64, 16))
+        self.head = nn.Sequential(nn.Linear(32, 64), nn.ReLU(), nn.Linear(64, 2))
+
+    def forward(self, image: torch.Tensor, meta: torch.Tensor) -> torch.Tensor:
+        return self.head(torch.cat((self.image(image), self.meta_branch(meta.float())), dim=1))
+
+
+class TwoInputFloatAdapter:
+    def build_model(self, context: Any) -> nn.Module:
+        return TwoInputFloatModel()
+
+    def build_optimizer(self, model: nn.Module, context: Any) -> Any:
+        return torch.optim.SGD(model.parameters(), lr=0.01)
+
+    def build_train_batch(self, scenario: Any, device: str) -> dict[str, torch.Tensor]:
+        return {
+            "image": torch.zeros(2, 8, device=device),
+            "meta": torch.zeros(2, 4, device=device, dtype=torch.float32),
+            "target": torch.zeros(2, dtype=torch.long, device=device),
+        }
+
+    build_validation_batch = build_train_batch
+
+    def training_step(self, model: nn.Module, batch: Any, context: Any) -> torch.Tensor:
+        return nn.functional.cross_entropy(model(batch["image"], batch["meta"]), batch["target"])
+
+    def validation_step(self, model: nn.Module, batch: Any, context: Any) -> torch.Tensor:
+        return model(batch["image"], batch["meta"])
+
+
+def test_noop_float_cast_in_two_input_model_keeps_width_reduction_available() -> None:
+    adapter = TwoInputFloatAdapter()
+    model = adapter.build_model({})
+    evidence = reduce_model(model, adapter, {"scenario": {}, "device": "cpu"}, SETTINGS)
+    assert evidence["applied"], evidence.get("reason")
+    assert evidence["reduced_parameter_count"] < evidence["original_parameter_count"]
+    assert model.meta_branch[0].out_features == 32
+    assert model.head[0].out_features == 32
+    batch = adapter.build_train_batch({}, "cpu")
+    assert model(batch["image"], batch["meta"]).shape == (2, 2)
+
+
+def test_default_none_optional_feature_uses_executed_branch_for_width_proof() -> None:
+    class OptionalFeatures(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.main = nn.Linear(8, 8)
+            self.side = nn.Linear(8, 8)
+            self.head = nn.Sequential(nn.Linear(16, 64), nn.ReLU(), nn.Linear(64, 2))
+
+        def forward(
+            self, image: torch.Tensor, cached_side: torch.Tensor | None = None
+        ) -> torch.Tensor:
+            image_feature = self.main(image)
+            side_feature = self.side(image) if cached_side is None else cached_side.float()
+            return self.head(torch.cat((image_feature, side_feature), dim=1))
+
+    model, evidence = reduce(Adapter(OptionalFeatures))
+    assert evidence["applied"] is True, evidence.get("reason")
+    assert model.head[0].out_features == 32
+    loss = nn.functional.cross_entropy(model(torch.randn(2, 8)), torch.zeros(2, dtype=torch.long))
+    loss.backward()
+
+
+class SubtractionGatedModel(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.image = nn.Sequential(nn.Linear(8, 64), nn.ReLU())
+        self.tabular = nn.Sequential(nn.Linear(8, 64), nn.ReLU())
+        self.gate = nn.Sequential(nn.Linear(128, 64), nn.Sigmoid())
+        self.head = nn.Sequential(nn.Linear(64, 64), nn.ReLU(), nn.Linear(64, 2))
+
+    def forward(self, value: torch.Tensor) -> torch.Tensor:
+        image = self.image(value)
+        tabular = self.tabular(value)
+        gate = self.gate(torch.cat((image, tabular), dim=1))
+        mixed = gate * image + (1.0 - gate) * tabular
+        return self.head(mixed + (image - tabular))
+
+
+def test_gated_scalar_and_tensor_subtraction_preserve_downstream_width_reduction() -> None:
+    adapter = Adapter(SubtractionGatedModel)
+    model, evidence = reduce(adapter)
+    assert evidence["applied"], evidence.get("reason")
+    assert evidence["reduced_parameter_count"] < evidence["original_parameter_count"]
+    assert model.head[0].in_features == 64
+    assert model.head[0].out_features == model.head[2].in_features == 32
+    for _ in range(2):
+        loss = adapter.training_step(model, adapter.build_train_batch({}, "cpu"), {})
+        loss.backward()
+        optimizer = adapter.build_optimizer(model, {})
+        optimizer.step()
+        optimizer.zero_grad()
+    assert model(torch.randn(2, 8)).shape == (2, 2)
+
+
+class ProbabilityHeadModel(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.hidden = nn.Linear(8, 64)
+        self.output = nn.Linear(64, 2)
+
+    def forward(self, value: torch.Tensor) -> torch.Tensor:
+        logits = self.output(torch.relu(self.hidden(value)))
+        return nn.functional.softmax(logits, dim=-1)
+
+
+def test_output_softmax_keeps_probability_width_and_reduces_independent_hidden_layer() -> None:
+    adapter = Adapter(ProbabilityHeadModel)
+    model, evidence = reduce(adapter)
+    assert evidence["applied"], evidence.get("reason")
+    assert model.hidden.out_features == model.output.in_features == 32
+    assert model.output.out_features == 2
+    probabilities = model(torch.randn(2, 8))
+    assert probabilities.shape == (2, 2)
+    torch.testing.assert_close(probabilities.sum(dim=1), torch.ones(2))
+
+
+class NormalizedFeaturesModel(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.features = nn.Linear(8, 32)
+        self.hidden = nn.Linear(32, 64)
+        self.output = nn.Linear(64, 2)
+
+    def forward(self, value: torch.Tensor) -> torch.Tensor:
+        normalized = nn.functional.normalize(self.features(value), dim=1)
+        return self.output(torch.relu(self.hidden(normalized)))
+
+
+def test_l2_normalization_keeps_feature_width_and_reduces_later_hidden_layer() -> None:
+    adapter = Adapter(NormalizedFeaturesModel)
+    model, evidence = reduce(adapter)
+    assert evidence["applied"], evidence.get("reason")
+    assert model.features.out_features == model.hidden.in_features == 32
+    assert model.hidden.out_features == model.output.in_features == 32
+    assert model.output.out_features == 2
+    for _ in range(2):
+        loss = adapter.training_step(model, adapter.build_train_batch({}, "cpu"), {})
+        loss.backward()
+        optimizer = adapter.build_optimizer(model, {})
+        optimizer.step()
+        optimizer.zero_grad()
+    assert model(torch.randn(2, 8)).shape == (2, 2)
+
+
+class BroadcastProbabilityModel(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.hidden = nn.Linear(8, 64)
+        self.output = nn.Linear(64, 2)
+        self.register_buffer("bin_weights", torch.tensor([[0.25, 0.75]]))
+
+    def forward(self, value: torch.Tensor) -> torch.Tensor:
+        probabilities = nn.functional.softmax(
+            self.output(torch.relu(self.hidden(value))), dim=-1,
+        )
+        return probabilities * self.bin_weights
+
+
+def test_fixed_bin_broadcast_keeps_output_width_and_reduces_hidden_layer() -> None:
+    adapter = Adapter(BroadcastProbabilityModel)
+    model, evidence = reduce(adapter)
+    assert evidence["applied"], evidence.get("reason")
+    assert model.hidden.out_features == model.output.in_features == 32
+    assert model.output.out_features == 2
+    assert model(torch.randn(2, 8)).shape == (2, 2)
+    assert model(torch.randn(1, 8)).shape == (1, 2)
+
+
+def test_timm_efficientnet_cpu_worker_executes_two_reduced_epochs(tmp_path: Path) -> None:
+    pytest.importorskip("timm")
+    source = HEADER + "\nimport timm\nSHAPE = [3, 64, 64]\n" + """
+class Model(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.backbone = timm.create_model('efficientnet_b0', pretrained=False, num_classes=0)
+        self.head = nn.Sequential(nn.Linear(self.backbone.num_features, 64),
+                                  nn.ReLU(), nn.Linear(64, 2))
+    def forward(self, x):
+        return self.head(self.backbone(x))
+""" + ADAPTER
+    (tmp_path / "candidate.py").write_text(source)
+    configured = audit_manifest({
+        "name": "timm_efficientnet_two_epochs", "shape": [3, 64, 64],
+        "batch_size": 2,
+    }, tmp_path)
+    configured["scenarios"]["cpu_epochs"] = 2
+    configured["candidate"]["adapter"] = "candidate:CandidateAdapter"
+    configured["execution"].update({"shape_reduction": SETTINGS, "cpu_threads": 1})
+    config_path = tmp_path / "preflight.json"
+    config_path.write_text(json.dumps(configured))
+    manifest = load_manifest(config_path)
+    response = _run(WorkerRequest(
+        stage="cpu_training", manifest=manifest.to_dict(),
+        scenario=manifest.scenarios.cpu_scenarios()[0], shape_reduction_allowed=True,
+    ).to_dict())
+    assert response.status == "PASS", response.diagnostics
+    assert response.evidence["epochs"] == response.evidence["steps"] == 2
+    reduction = response.evidence["shape_reduction"]
+    assert reduction["applied"], reduction
+    assert reduction["reduced_parameter_count"] < reduction["original_parameter_count"]
 
 
 @pytest.mark.parametrize("dimension", [1, 2])

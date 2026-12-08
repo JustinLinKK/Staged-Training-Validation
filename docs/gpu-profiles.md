@@ -9,6 +9,7 @@ Bundled profiles:
 - `nvidia/v100_16gb`
 - `nvidia/v100_32gb`
 - `nvidia/a10_24gb`
+- `nvidia/a10g_23028mib` (A10G-1 measured memory; verify other A10G devices separately)
 - `nvidia/a100_40gb`
 
 Profile checks are capability filters, not CUDA execution. CUDA-only packages, custom extensions,

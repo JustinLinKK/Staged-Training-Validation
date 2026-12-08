@@ -9,7 +9,15 @@
 | `construction` | Original model construction, parameters, optimizer type, and parameter ownership |
 | `data_contract` | Real adapter fixture/batch path, ranks, and target dtype |
 | `abstract_forward` | Every original-shape batch/shape/precision scenario using export and meta execution |
-| `cpu_training` | Finite scalar loss, backward, gradients, optimizer updates, optional second step, and normal/final batches |
+| `cpu_training` | Finite scalar loss, backward, gradients, optimizer updates, optional second step or two CPU fixture epochs, and normal/final batches |
+
+`scenarios.cpu_epochs: 2` rebuilds the adapter-supplied CPU batch once per epoch
+while retaining the same model and optimizer. A two-example fixture with batch size
+two is therefore traversed twice if the adapter faithfully returns both fixture
+examples. This does **not** certify two epochs over the complete training data;
+the report records the fixture-scoped epoch count. The older
+`stateful_two_steps` switch remains compatible and checks two optimizer steps,
+but does not itself assert epoch coverage.
 | `validation` | Separate configured validation under `eval()` and `no_grad()` |
 | `memory` | Original-model parameter/gradient bytes and labeled optimizer/activation estimates |
 

@@ -59,9 +59,13 @@ node count; a canceled job with a recorded start remains a buggy executed
 node.
 
 The light image intentionally omits PyTorch, timm, and NVIDIA tools. Import
-availability is supplied from the caller's Python environment; checks that
-need a third-party model registry or `nvidia-smi` cannot be reproduced inside
-this image. Do not claim those checks passed based on this container alone.
+availability may be checked only against an explicit module inventory from
+the **candidate execution environment** (`available_modules` in a JSON request,
+or the same argument to `DockerStaticChecker`). Without that inventory,
+unconditional imports are not rejected solely because they are absent from
+the controller or checker image; their availability remains unverified. Checks
+that need a third-party model registry or `nvidia-smi` cannot be reproduced
+inside this image. Do not claim those checks passed based on this container alone.
 The two-epoch probe must therefore run in the candidate's own environment,
 with real task fixtures and a bounded timeout. This feature is opt-in and
 does not modify already running experiments.

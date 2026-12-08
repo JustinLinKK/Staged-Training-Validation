@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 PROTOCOL_VERSION = 1
-SHAPE_REDUCER_REVISION = 5
+SHAPE_REDUCER_REVISION = 14
 
 
 @dataclass(frozen=True)

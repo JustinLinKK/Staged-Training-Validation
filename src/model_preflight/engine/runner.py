@@ -36,16 +36,19 @@ def _hash_tree(root: Path | None) -> str:
             relative = path.relative_to(root)
         except ValueError:
             continue
-        if (
-            path.is_symlink()
-            or not path.is_file()
-            or any(
-                part in {".git", "__pycache__", ".model-preflight-cache"}
-                for part in relative.parts
-            )
+        if any(
+            part in {".git", "__pycache__", ".model-preflight-cache"}
+            for part in relative.parts
         ):
             continue
+        if not path.is_file() and not path.is_symlink():
+            continue
         digest.update(str(relative).encode("utf-8"))
+        if path.is_symlink():
+            digest.update(b"<symlink>")
+            digest.update(os.fsencode(path.readlink()))
+        if not path.is_file():
+            continue
         try:
             digest.update(path.read_bytes())
         except OSError:
@@ -208,7 +211,19 @@ class PreflightRunner:
                 stages.append(result)
                 by_name[result.name] = result
 
-            if StageName.DATA_CONTRACT.value in self.only:
+            construction = by_name.get(StageName.CONSTRUCTION.value)
+            unsupported_framework = construction is not None and any(
+                diagnostic.code == "ENV004" for diagnostic in construction.diagnostics
+            )
+            if unsupported_framework:
+                for name in (StageName.DATA_CONTRACT.value, StageName.ABSTRACT_FORWARD.value,
+                             StageName.CPU_TRAINING.value, StageName.VALIDATION.value):
+                    if name in self.only:
+                        result = _skipped(name, "model framework is outside the PyTorch checker contract")
+                        stages.append(result)
+                        by_name[name] = result
+
+            if StageName.DATA_CONTRACT.value in self.only and not unsupported_framework:
                 result = self._worker(
                     StageName.DATA_CONTRACT,
                     normal_scenario,
@@ -217,7 +232,7 @@ class PreflightRunner:
                 stages.append(result)
                 by_name[result.name] = result
 
-            if StageName.ABSTRACT_FORWARD.value in self.only:
+            if StageName.ABSTRACT_FORWARD.value in self.only and not unsupported_framework:
                 result = self._scenarios(
                     StageName.ABSTRACT_FORWARD,
                     self.manifest.scenarios.matrix(),
@@ -234,7 +249,7 @@ class PreflightRunner:
                     for name in ("construction", "data_contract", "abstract_forward")
                 )
             )
-            if StageName.CPU_TRAINING.value in self.only:
+            if StageName.CPU_TRAINING.value in self.only and not unsupported_framework:
                 cpu_scenarios = self.manifest.scenarios.cpu_scenarios()
                 if self.manifest.task.drop_last:
                     cpu_scenarios = cpu_scenarios[:1]
@@ -247,7 +262,7 @@ class PreflightRunner:
                 stages.append(result)
                 by_name[result.name] = result
 
-            if StageName.VALIDATION.value in self.only:
+            if StageName.VALIDATION.value in self.only and not unsupported_framework:
                 if self.manifest.scenarios.run_validation:
                     validation_scenario = {**normal_scenario, "mode": "validation"}
                     result = self._worker(
@@ -301,7 +316,8 @@ class PreflightRunner:
         diagnostics = [diagnostic for stage in stages for diagnostic in stage.diagnostics]
         status = status_from_diagnostics(diagnostics)
         gpu_check_required = any(
-            item.classification is Classification.INCONCLUSIVE for item in diagnostics
+            item.classification is Classification.INCONCLUSIVE or item.code == "GPU003"
+            for item in diagnostics
         )
         gpu_check_required = gpu_check_required or any(
             evidence.get("shape_reduction", {}).get("applied", False)
