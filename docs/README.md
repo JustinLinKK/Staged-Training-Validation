@@ -20,6 +20,10 @@ interface, not a shared-contract startup certificate. New integrations use `subm
 
 ## Historical evidence
 
+The [consolidated recorded evaluation](recorded-node-results.md) contains one table for
+750 unique nodes, a per-node CSV and source-version provenance. Repair reruns replace earlier
+records for the same node; this consolidation does not constitute a current-release rerun.
+
 The v0.2.1 [paper-release guide](paper-release.md), shape-reduction studies and figures are
 preserved for their recorded implementation. Read that tagged version to reproduce them.
 They do not measure the current reduced-startup workflow, admission states or four-check default.

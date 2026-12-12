@@ -1,0 +1,116 @@
+{
+  "scope": "Latest recorded result per unique task/node; multiple evaluated checker versions.",
+  "newest_published_checker_run": false,
+  "new_candidate_execution": false,
+  "unique_nodes": 750,
+  "evaluation_attempts": 1156,
+  "superseded_attempts": 406,
+  "confirmed_dataset_exclusions": 0,
+  "report_hashes_verified": 750,
+  "outcomes": {
+    "PASS_WITH_RISK": 455,
+    "FAIL": 114,
+    "PASS": 179,
+    "INCONCLUSIVE": 2
+  },
+  "per_task": {
+    "google-quest-challenge": {
+      "nodes": 281,
+      "PASS_WITH_RISK": 108,
+      "source_unknown": 77,
+      "FAIL": 47,
+      "PASS": 126
+    },
+    "petfinder-pawpularity-score": {
+      "nodes": 138,
+      "PASS_WITH_RISK": 98,
+      "source_unknown": 0,
+      "FAIL": 22,
+      "PASS": 18
+    },
+    "seti-breakthrough-listen": {
+      "nodes": 331,
+      "PASS": 35,
+      "source_unknown": 1,
+      "PASS_WITH_RISK": 249,
+      "INCONCLUSIVE": 2,
+      "FAIL": 45
+    }
+  },
+  "raw_source_unknown": 78,
+  "mean_recorded_node_seconds": 9.250294084466084,
+  "evaluation_checker_versions": {
+    "c75f64c3593b659c43914fd614ddce8ffe232c7def4cf0de88a81a031c33a515": 462,
+    "e6910d28a1bafef8b97740240396e54ad97b14aefb4516cd8e276b6d8bb9e287": 36,
+    "4fabf3598f948e78e7a62ddf524f4c638867de79032261fa6a23cf074e3350e3": 82,
+    "ecf405c4d36570416a6bea6b9afb2c479cbd7610631f1ccb8f06e4615972c132": 50,
+    "0376d655f2ed2674dc0a94ebb86ee9f27a92855572f2490dc2e9c1254fa8166a": 120
+  },
+  "selected_records_by_run": {
+    "preflight_next500/run500_v1": 418,
+    "preflight_unknown_followup/subset80_v1": 36,
+    "preflight_inconclusive82/run82_v1": 82,
+    "preflight_bounded_startup/baseline250_v1": 50,
+    "preflight_unknown44/run44_v1": 44,
+    "preflight_bounded_startup/subset200_v1": 120
+  },
+  "raw_fail_causal_categories": {
+    "candidate_code_bug": 26,
+    "candidate_code_defect": 28,
+    "bounded_sampling_mismatch": 14,
+    "contract_reconstruction_defect": 28,
+    "contract_reconstruction": 8,
+    "candidate_environment_incompatibility": 3,
+    "causal_uncertainty": 1,
+    "missing_dependency_misclassified": 2,
+    "contract_reconstruction_and_bounded_sampling": 2,
+    "checker_sampling_defect": 2
+  },
+  "merge_key": [
+    "task",
+    "node_id"
+  ],
+  "selection_rule": "greatest completed_unix_seconds",
+  "original_manifest_identity_conflicts": 0,
+  "original_candidate_hash_conflicts": 0,
+  "inputs": [
+    {
+      "run": "preflight_bounded_startup/baseline250_v1",
+      "attempts": 250,
+      "results_sha256": "b21bfabe97748d956b3038289dbf209dffdbba5ffa580f43ad9289c0ad1a839e"
+    },
+    {
+      "run": "preflight_bounded_startup/subset200_v1",
+      "attempts": 200,
+      "results_sha256": "9d93fe35b84eae516c248cc2c4ee3daebcde6a994a2bdc6963ca6ba1c506fcc9"
+    },
+    {
+      "run": "preflight_unknown_followup/subset80_v1",
+      "attempts": 80,
+      "results_sha256": "781319cee8ce57f94c9edeab25745a163a9882dc069878a74211ed28a86d2c60"
+    },
+    {
+      "run": "preflight_unknown44/run44_v1",
+      "attempts": 44,
+      "results_sha256": "41b866235e823605b093b1fc0e42838144de090f122590470e0305f29d39baee"
+    },
+    {
+      "run": "preflight_next500/run500_v1",
+      "attempts": 500,
+      "results_sha256": "b19310d50f0d0ec6ea26f3669ced74ccdc78a018ef33f9e9fccc02144768fa05"
+    },
+    {
+      "run": "preflight_inconclusive82/run82_v1",
+      "attempts": 82,
+      "results_sha256": "2c76bac71365255193bb6d2a2b157d6255b176dcca360a39ce72160a52bd1708"
+    }
+  ],
+  "csv_sha256": "bc144de41df5872c56a3214c0e48720d545743d855e7824d006086062c7ddb34",
+  "limitations": [
+    "750 completed distinct nodes, not a completed 1000-node corpus.",
+    "No PASS_INCONCLUSIVE/BLOCK_INCONCLUSIVE labels inferred from old reports.",
+    "Raw FAIL is not proof of an original candidate bug.",
+    "Source UNKNOWN overlaps final outcomes and is not an additional node count.",
+    "No full training, CUDA correctness or independent bug-detection accuracy claim."
+  ]
+}

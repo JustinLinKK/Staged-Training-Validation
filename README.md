@@ -12,6 +12,10 @@ check continues in the background.
 [Agent integration](docs/agent-integration.md) · [Manifest and submission contract](docs/manifest.md) ·
 [Diagnostics](docs/diagnostics.md) · [Development](docs/development.md)
 
+The [consolidated recorded evaluation](docs/recorded-node-results.md) reports 750 unique nodes
+in one table, retaining each node's latest recorded result. It includes per-node provenance
+and explicitly identifies its measured checker versions; it is not a rerun of this release.
+
 ## Install
 
 Use Python 3.10+ on Linux or WSL2, the intended candidate environment and working bubblewrap
