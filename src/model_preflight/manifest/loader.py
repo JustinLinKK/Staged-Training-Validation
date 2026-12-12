@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import math
+from copy import deepcopy
 from importlib.resources import files
 from pathlib import Path
 from typing import Any, cast
@@ -18,7 +20,6 @@ from model_preflight.manifest.models import (
     Manifest,
     PolicyConfig,
     ScenarioConfig,
-    ShapeReductionConfig,
     TargetConfig,
     TaskConfig,
 )
@@ -35,6 +36,25 @@ def _path(base: Path, value: str | None) -> Path | None:
         return None
     candidate = Path(value).expanduser()
     return (base / candidate).resolve() if not candidate.is_absolute() else candidate.resolve()
+
+
+def validate_data_dependent_shapes(value: Any) -> None:
+    schema = _schema()
+    contract = schema["properties"]["execution"]["properties"]["data_dependent_shapes"]
+    try:
+        jsonschema.Draft202012Validator({"$defs": schema["$defs"], **contract}).validate(value)
+    except jsonschema.ValidationError as exc:
+        raise ManifestError(f"invalid data_dependent_shapes: {exc.message}") from exc
+
+
+def validate_scenario_parameters(value: Any) -> None:
+    contract = _schema()["properties"]["scenarios"]["properties"]["parameters"]
+    try:
+        jsonschema.Draft202012Validator(contract).validate(value)
+    except jsonschema.ValidationError as exc:
+        raise ManifestError(f"invalid scenario parameters: {exc.message}") from exc
+    if any(isinstance(item, float) and not math.isfinite(item) for item in value.values()):
+        raise ManifestError("scenario parameters must contain finite numbers")
 
 
 def load_manifest(path: str | Path) -> Manifest:
@@ -61,12 +81,14 @@ def load_manifest(path: str | Path) -> Manifest:
     candidate_raw = raw["candidate"]
     task_raw = raw["task"]
     scenario_raw = raw["scenarios"]
+    validate_scenario_parameters(scenario_raw.get("parameters", {}))
     execution_raw = raw.get("execution", {})
     policy_raw = raw.get("policy", {})
     candidate_root = _path(base, candidate_raw["root"])
     assert candidate_root is not None
     fixture_root = _path(base, task_raw.get("fixture_root"))
-    validate_paths(candidate_root, fixture_root)
+    if "submission" not in raw:
+        validate_paths(candidate_root, fixture_root)
 
     warning = float(policy_raw.get("memory_warning_fraction", 0.7))
     high_risk = float(policy_raw.get("memory_high_risk_fraction", 0.9))
@@ -79,7 +101,8 @@ def load_manifest(path: str | Path) -> Manifest:
         candidate=CandidateConfig(
             id=candidate_raw["id"],
             root=candidate_root,
-            adapter=candidate_raw["adapter"],
+            adapter=candidate_raw.get("adapter", ""),
+            kind=candidate_raw.get("kind", "pytorch"),
         ),
         task=TaskConfig(
             name=task_raw["name"],
@@ -106,9 +129,12 @@ def load_manifest(path: str | Path) -> Manifest:
             },
             precision=tuple(scenario_raw.get("precision", ["fp32"])),
             stateful_two_steps=bool(scenario_raw.get("stateful_two_steps", False)),
+            parameters=dict(scenario_raw.get("parameters", {})),
         ),
         target=TargetConfig(profile=raw["target"]["profile"]),
         execution=ExecutionConfig(
+            total_timeout_seconds=float(execution_raw.get("total_timeout_seconds", 300.0)),
+            reduced_workload=execution_raw.get("reduced_workload", True),
             abstract_timeout_seconds=float(
                 execution_raw.get("abstract_timeout_seconds", 30.0)
             ),
@@ -121,10 +147,11 @@ def load_manifest(path: str | Path) -> Manifest:
                 execution_raw.get("allow_real_cpu_abstract_fallback", False)
             ),
             cache=bool(execution_raw.get("cache", False)),
-            shape_reduction=ShapeReductionConfig(**execution_raw.get("shape_reduction", {})),
-            seed=execution_raw.get("seed"),
-            max_workers=int(execution_raw.get("max_workers", 1)),
-            cpu_threads=int(execution_raw.get("cpu_threads", 1)),
+            cpu_model_initialization=bool(execution_raw.get("cpu_model_initialization", False)),
+            cpu_fixture_initialization=bool(execution_raw.get("cpu_fixture_initialization", False)),
+            target_autocast=bool(execution_raw.get("target_autocast", False)),
+            operator_evidence=_path(base, execution_raw.get("operator_evidence")),
+            data_dependent_shapes=tuple(execution_raw.get("data_dependent_shapes", [])),
         ),
         policy=PolicyConfig(
             mode=PolicyMode(policy_raw.get("mode", "balanced")),
@@ -133,4 +160,5 @@ def load_manifest(path: str | Path) -> Manifest:
             memory_failure_fraction=failure,
         ),
         source_path=source_path,
+        submission=deepcopy(raw.get("submission")),
     )

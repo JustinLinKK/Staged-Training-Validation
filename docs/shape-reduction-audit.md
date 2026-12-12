@@ -1,5 +1,7 @@
 # Shape-reduction adversarial audit
 
+> Historical v0.2.1 evidence. Reproduce this workflow from the [v0.2.1 tag](https://github.com/JustinLinKK/Staged-Training-Validation/tree/v0.2.1), including its scripts. These results and options do not describe current bounded-startup admission. See [current integration](agent-integration.md).
+
 For release scope and availability of raw artifacts, see the [paper-release guide](paper-release.md).
 
 This follow-up tests defect detection with **automatic reduction only**. No reduction-off

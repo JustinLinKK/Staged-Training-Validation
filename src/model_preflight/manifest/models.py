@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,7 @@ class CandidateConfig:
     id: str
     root: Path
     adapter: str
+    kind: str = "pytorch"
 
 
 @dataclass(frozen=True)
@@ -38,6 +40,7 @@ class ScenarioConfig:
     fixture: dict[str, tuple[int, ...]] = field(default_factory=dict)
     precision: tuple[str, ...] = ("fp32",)
     stateful_two_steps: bool = False
+    parameters: dict[str, Any] = field(default_factory=dict)
 
     def matrix(self) -> list[dict[str, Any]]:
         shapes = self.input_shapes | self.boundary_shapes
@@ -49,6 +52,7 @@ class ScenarioConfig:
                 for precision in self.precision:
                     result.append(
                         {
+                            **self.parameters,
                             "batch_size": batch_size,
                             "shape_name": shape_name,
                             "input_shape": list(shape),
@@ -62,6 +66,7 @@ class ScenarioConfig:
     def cpu_scenarios(self) -> list[dict[str, Any]]:
         first_shape = next(iter(self.input_shapes.items()), ("default", ()))
         normal = {
+            **self.parameters,
             "batch_size": self.train_batch_sizes[0],
             "shape_name": first_shape[0],
             "input_shape": list(first_shape[1]),
@@ -87,13 +92,6 @@ class TargetConfig:
 
 
 @dataclass(frozen=True)
-class ShapeReductionConfig:
-    mode: str = "off"
-    width_factor: float = 0.5
-    minimum_width: int = 16
-
-
-@dataclass(frozen=True)
 class ExecutionConfig:
     abstract_timeout_seconds: float = 30.0
     cpu_timeout_seconds: float = 90.0
@@ -102,11 +100,14 @@ class ExecutionConfig:
     maximum_output_bytes: int = 1_000_000
     disable_network: bool = True
     allow_real_cpu_abstract_fallback: bool = False
+    cpu_model_initialization: bool = False
+    cpu_fixture_initialization: bool = False
+    target_autocast: bool = False
+    operator_evidence: Path | None = None
     cache: bool = False
-    shape_reduction: ShapeReductionConfig = field(default_factory=ShapeReductionConfig)
-    seed: int | None = None
-    max_workers: int = 1
-    cpu_threads: int = 1
+    data_dependent_shapes: tuple[dict[str, Any], ...] = ()
+    total_timeout_seconds: float = 300.0
+    reduced_workload: bool = True
 
 
 @dataclass(frozen=True)
@@ -127,14 +128,17 @@ class Manifest:
     execution: ExecutionConfig
     policy: PolicyConfig
     source_path: Path
+    submission: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema_version": self.schema_version,
+            **({"submission": deepcopy(self.submission)} if self.submission is not None else {}),
             "candidate": {
                 "id": self.candidate.id,
                 "root": str(self.candidate.root),
-                "adapter": self.candidate.adapter,
+                **({"adapter": self.candidate.adapter} if self.candidate.adapter else {}),
+                "kind": self.candidate.kind,
             },
             "task": {
                 key: value
@@ -167,9 +171,12 @@ class Manifest:
                 },
                 "precision": list(self.scenarios.precision),
                 "stateful_two_steps": self.scenarios.stateful_two_steps,
+                "parameters": dict(self.scenarios.parameters),
             },
             "target": {"profile": self.target.profile},
             "execution": {
+                "total_timeout_seconds": self.execution.total_timeout_seconds,
+                "reduced_workload": self.execution.reduced_workload,
                 "abstract_timeout_seconds": self.execution.abstract_timeout_seconds,
                 "cpu_timeout_seconds": self.execution.cpu_timeout_seconds,
                 "maximum_cpu_memory_mb": self.execution.maximum_cpu_memory_mb,
@@ -180,14 +187,12 @@ class Manifest:
                     self.execution.allow_real_cpu_abstract_fallback
                 ),
                 "cache": self.execution.cache,
-                "max_workers": self.execution.max_workers,
-                "cpu_threads": self.execution.cpu_threads,
-                "shape_reduction": {
-                    "mode": self.execution.shape_reduction.mode,
-                    "width_factor": self.execution.shape_reduction.width_factor,
-                    "minimum_width": self.execution.shape_reduction.minimum_width,
-                },
-                **({"seed": self.execution.seed} if self.execution.seed is not None else {}),
+                "cpu_model_initialization": self.execution.cpu_model_initialization,
+                "cpu_fixture_initialization": self.execution.cpu_fixture_initialization,
+                "target_autocast": self.execution.target_autocast,
+                "operator_evidence": (str(self.execution.operator_evidence)
+                                      if self.execution.operator_evidence is not None else None),
+                "data_dependent_shapes": list(self.execution.data_dependent_shapes),
             },
             "policy": {
                 key: value

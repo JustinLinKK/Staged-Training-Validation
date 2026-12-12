@@ -1,5 +1,7 @@
 # Paper software release: v0.2.1
 
+> Historical v0.2.1 evidence. Reproduce this workflow from the [v0.2.1 tag](https://github.com/JustinLinKK/Staged-Training-Validation/tree/v0.2.1), including its scripts. These results and options do not describe current bounded-startup admission. See [current integration](agent-integration.md).
+
 Release date: **2026-10-17**. This is a research software snapshot, not a claim of universal
 model correctness or completed GPU validation. Cite [CITATION.cff](../CITATION.cff), pin the
 release tag or full commit, and record the actual environment used for each experiment.

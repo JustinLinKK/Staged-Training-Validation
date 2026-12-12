@@ -1,0 +1,13 @@
+schema_version: 1
+vendor: nvidia
+name: L40S-48GB
+architecture: ada
+compute_capability: "8.9"
+vram_bytes: 51539607552
+native_training_dtypes: [fp32, fp16, bf16, tf32, fp8]
+unsupported_features: [nvfp4]
+notes: >-
+  Nominal memory profile; runtime admission uses collected available memory.
+  FP8 backend and cuBLASLt requirements are checked separately.
+  Sources: https://developer.nvidia.com/cuda/gpus and
+  https://www.nvidia.com/en-gb/data-center/l40s/ (verified 2026-12-08).

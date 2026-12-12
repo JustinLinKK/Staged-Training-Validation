@@ -1,93 +1,59 @@
 # Installation
 
-Model Preflight is distributed from this Git repository and local wheel/source archives.
-There is no public PyPI release. Do not use `pip install model-preflight` from PyPI: that name
-belongs to an unrelated project. The import remains `model_preflight`, and the command remains
-`model-preflight`.
-
-## Clone and install
-
-Use Python 3.10+ on Linux or WSL2. Native Windows is not supported by the POSIX worker isolation
-implementation. A dedicated virtual environment avoids conflicts with unrelated packages.
+Install this repository, not the unrelated public PyPI package named `model-preflight`.
+Use Python 3.10+ on Linux or WSL2. The package imports as `model_preflight` and installs the
+`model-preflight` command. Candidate startup requires bubblewrap and working user namespaces.
+Install candidate libraries and stage real resources in the intended execution environment.
 
 ```bash
-git clone https://github.com/JustinLinKK/nn-model-preflight-checker.git
-cd nn-model-preflight-checker
-git checkout v0.2.1
+git clone https://github.com/JustinLinKK/Staged-Training-Validation.git
+cd Staged-Training-Validation
+# Pin the framework-approved commit before production use.
 python -m venv .venv
 . .venv/bin/activate
-python -m pip install .
+python -m pip install -e .
 model-preflight --version
 ```
 
-If an appropriate environment is already active, the installation step is just
-`python -m pip install .`. It installs the checker and any missing declared dependencies;
-an existing compatible PyTorch installation is reused. The package does not require Conda.
-
-## Install directly from Git
-
-This single command installs the paper version without a managed checkout; Git must be present:
-
-```bash
-python -m pip install "git+https://github.com/JustinLinKK/nn-model-preflight-checker.git@v0.2.1"
-```
-
-Use a full commit SHA instead of the tag for an immutable dependency pin. For a requirements
-file, the equivalent direct reference is:
-
-```text
-model-preflight @ git+https://github.com/JustinLinKK/nn-model-preflight-checker.git@v0.2.1
-```
-
-Examples and research scripts are available in the repository/source distribution; the runtime
-wheel contains the Python package, schemas, profiles, license, and console entry point.
-
-## CPU-only dependency installation
-
-The default PyTorch package selected by pip can include GPU dependencies. To prepare a small
-CPU-only environment, select the CPU build first, then install the checker:
+An existing compatible environment can be used instead of creating a virtual environment.
+For CPU-only installations, install the CPU PyTorch build before installing the checker:
 
 ```bash
 python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
 python -m pip install .
 ```
 
-Use the Git URL above for the second command when no checkout is present. Candidate libraries
-such as Transformers, tokenizers, or dataset readers must be installed separately in this same
-environment. The checker does not download candidate dependencies during a check. For paper
-reproduction, record exact Python/PyTorch/library versions; the package's minimum requirements
-are not an assertion that every optional architecture is supported by every PyTorch release.
+The checker never downloads candidate dependencies or substitutes datasets during a check.
+Install optional candidate dependencies in the interpreter that executes the shared hooks.
+On Debian/Ubuntu, bubblewrap is provided by the `bubblewrap` system package. Containers must
+permit the required namespace setup; failed isolation is a blocked check, not a reason to bypass it.
 
-## Wheel or source archive
-
-Build artifacts from a checkout:
+## Verify the current worker
 
 ```bash
-python -m pip install build
-python -m build
-python -m pip install dist/model_preflight-0.2.1-py3-none-any.whl
+python -m pip install numpy  # dependency of this demonstration
+python examples/shared_startup/prepare.py --output /tmp/preflight-demo/manifest.json
+model-preflight check /tmp/preflight-demo/manifest.json --report /tmp/preflight-demo/report.json
+model-preflight check /tmp/preflight-demo/manifest.json --format events
 ```
 
-The wheel also works in an offline environment when all runtime dependencies are already
-installed. A plain `pip install` from the wheel resolves dependencies normally; do not use
-`--no-deps` to hide missing requirements.
+The two commands perform independent demonstrations of synchronous and asynchronous interfaces.
+Use one interface per real candidate. This example uses synthetic rows solely to verify setup;
+it provides no corpus, model-quality or GPU evidence. Regenerate the worker-bound manifest when
+changing interpreter or environment.
 
-## Integration and overhead
+## Pinning and package distribution
 
-```python
-from model_preflight import check, submit
+A production requirements file should use an immutable checker commit:
 
-report = check("preflight.yaml")
-submission = submit("preflight.yaml")
-initial = submission.initial.to_dict()
-# Continue framework work; consume the final result later.
-final = submission.completion.result().to_dict()
+```text
+model-preflight @ git+https://github.com/JustinLinKK/Staged-Training-Validation.git@<commit-sha>
 ```
 
-These are two independent checks; use whichever API matches the integration. In a long-lived
-framework, installing once and importing the package avoids a Docker launch for every trusted
-candidate. Runtime stages still use fresh subprocesses, so their PyTorch imports and simulation
-costs remain. This is not a claim of a newly measured end-to-end speedup.
+Build a wheel/source archive with `python -m build`. Install the resulting wheel with pip after
+provisioning candidate dependencies. Schemas, profiles and runtime modules are packaged in the
+wheel; examples, tests and guides also ship in the source archive. The historical `v0.2.1` tag
+remains available for paper reproduction and does not provide the current admission workflow.
 
-For untrusted generated code, retain the [CPU container workflow](agent-integration.md#cpu-container-worker)
-and [security controls](security.md). All existing Dockerfiles remain unchanged in this release.
+Continue with [agent integration](agent-integration.md), [security](security.md) and
+[development verification](development.md).

@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.3.0 - 2026-12-11
+
+Contract-based bounded startup and explicit speculative admission.
+
+- Replace adapter-only whole-job admission with a hash-bound shared execution contract for neural,
+  CPU and non-ML pipelines; retain component diagnostics and the independent Lightning interface.
+- Add PASS_INCONCLUSIVE for validated prerequisites with unresolved CPU evidence, and
+  BLOCK_INCONCLUSIVE for missing prerequisites or untrusted evidence. Neither is a certificate.
+- Enable supported bounded-workload reductions and speculative static admission by default,
+  with four shared concurrent checks, aggregate memory admission and a 300-second total deadline.
+- Preserve background failures, validate immutable inputs, cancel owned checks on execution
+  termination and expose event schema 2 through submit()/CLI events.
+- Check explicit hardware/software/precision requirements and declared CUDA CPU references;
+  CPU success does not certify target kernels or precision numerics.
+- Replace agent integration, installation and architecture guidance; add a worker-bound synthetic
+  CPU demonstration. Historical corpus reports and v0.2 reduction evidence remain version-scoped.
+
+Migration: use the shared submission contract and new admission states. Component-only checks no
+longer authorize whole-job execution. The old hidden-width `shape_reduction` option belongs to the
+v0.2 pipeline; `execution.reduced_workload` controls current bounded-startup reductions.
+
 ## 0.2.1 - 2026-10-17
 
 Paper software release, superseding v0.2.0.

@@ -5,15 +5,21 @@
   "type": "object",
   "additionalProperties": false,
   "required": ["schema_version", "candidate", "task", "scenarios", "target"],
+  "allOf": [{
+    "if": {"not": {"required": ["submission"]}},
+    "then": {"properties": {"candidate": {"required": ["adapter"]}}}
+  }],
   "properties": {
     "schema_version": {"const": 1},
+    "submission": {"type": "object"},
     "candidate": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["id", "root", "adapter"],
+      "required": ["id", "root"],
       "properties": {
         "id": {"type": "string", "minLength": 1},
         "root": {"type": "string", "minLength": 1},
+        "kind": {"enum": ["pytorch", "cpu"], "default": "pytorch"},
         "adapter": {
           "type": "string",
           "pattern": "^[A-Za-z_][A-Za-z0-9_.]*:[A-Za-z_][A-Za-z0-9_.]*$"
@@ -60,7 +66,16 @@
           "items": {"enum": ["fp32", "fp16", "bf16", "tf32", "fp8", "nvfp4"]},
           "default": ["fp32"]
         },
-        "stateful_two_steps": {"type": "boolean", "default": false}
+        "stateful_two_steps": {"type": "boolean", "default": false},
+        "parameters": {
+          "type": "object", "maxProperties": 32,
+          "propertyNames": {
+            "pattern": "^[A-Za-z][A-Za-z0-9_]*$",
+            "not": {"enum": ["batch_size", "shape_name", "input_shape", "precision", "mode", "fixture",
+                              "device", "fixture_root", "manifest", "scenario"]}
+          },
+          "additionalProperties": {"type": ["string", "number", "boolean", "null"], "maxLength": 4096}
+        }
       }
     },
     "target": {
@@ -74,25 +89,25 @@
       "additionalProperties": false,
       "properties": {
         "abstract_timeout_seconds": {"type": "number", "exclusiveMinimum": 0, "default": 30},
+        "total_timeout_seconds": {"type": "number", "exclusiveMinimum": 0, "maximum": 300, "default": 300},
+        "reduced_workload": {"type": "boolean", "default": true},
         "cpu_timeout_seconds": {"type": "number", "exclusiveMinimum": 0, "default": 90},
         "maximum_cpu_memory_mb": {"type": "integer", "minimum": 128, "default": 8192},
         "maximum_processes": {"type": "integer", "minimum": 1, "default": 32},
         "maximum_output_bytes": {"type": "integer", "minimum": 1024, "default": 1000000},
         "disable_network": {"type": "boolean", "default": true},
         "allow_real_cpu_abstract_fallback": {"type": "boolean", "default": false},
-        "cache": {"type": "boolean", "default": false},
-        "max_workers": {"type": "integer", "minimum": 1, "default": 1},
-        "cpu_threads": {"type": "integer", "minimum": 1, "default": 1},
-        "seed": {"type": "integer", "minimum": 0, "maximum": 4294967295},
-        "shape_reduction": {
-          "type": "object",
-          "additionalProperties": false,
-          "properties": {
-            "mode": {"enum": ["off", "auto"], "default": "off"},
-            "width_factor": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1, "default": 0.5},
-            "minimum_width": {"type": "integer", "minimum": 8, "multipleOf": 8, "default": 16}
-          }
-        }
+        "cpu_model_initialization": {"type": "boolean", "default": false},
+        "cpu_fixture_initialization": {"type": "boolean", "default": false},
+        "target_autocast": {"type": "boolean", "default": false},
+        "operator_evidence": {"type": ["string", "null"], "minLength": 1},
+        "data_dependent_shapes": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {"$ref": "#/$defs/data_dependency"},
+          "default": []
+        },
+        "cache": {"type": "boolean", "default": false}
       }
     },
     "policy": {
@@ -107,6 +122,1016 @@
     }
   },
   "$defs": {
+    "native_call_site": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "line",
+        "column",
+        "end_line",
+        "end_column"
+      ],
+      "properties": {
+        "line": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "column": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "end_line": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "end_column": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "native_workflow": {
+      "oneOf": [
+        {"$ref": "#/$defs/native_cpu_workflow"},
+        {"$ref": "#/$defs/native_neural_workflow"},
+        {"$ref": "#/$defs/native_refit_workflow"}
+      ]
+    },
+    "native_neural_workflow": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["native_program"],
+      "properties": {
+        "native_program": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "loader", "preparation_program", "program"],
+          "properties": {
+            "kind": {"const": "neural_training"},
+            "loader": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["path", "symbol"],
+              "properties": {
+                "path": {"type": "string", "minLength": 1},
+                "symbol": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"}
+              }
+            },
+            "preparation_program": {"$ref": "#/$defs/native_neural_source"},
+            "program": {"$ref": "#/$defs/native_neural_source"}
+          }
+        }
+      }
+    },
+    "native_neural_source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path"],
+      "properties": {"path": {"type": "string", "minLength": 1}}
+    },
+    "native_refit_workflow": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "native_program"
+      ],
+      "properties": {
+        "native_program": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "loader",
+            "program",
+            "call_sites",
+            "variables",
+            "resource",
+            "train_csv",
+            "sample_csv",
+            "output_csv",
+            "id_column",
+            "target_column",
+            "feature_key",
+            "metric_symbol",
+            "data_layout",
+            "scope",
+            "secondary_output_csv",
+            "estimator"
+          ],
+          "properties": {
+            "kind": {
+              "const": "cpu_refit"
+            },
+            "loader": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "path",
+                "symbol"
+              ],
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "symbol": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                }
+              }
+            },
+            "program": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "path"
+              ],
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            },
+            "call_sites": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "preparation_capture",
+                "fit",
+                "heldout_predict",
+                "metric",
+                "test_predict",
+                "output",
+                "refit",
+                "output_copy"
+              ],
+              "properties": {
+                "preparation_capture": {
+                  "$ref": "#/$defs/native_call_site"
+                },
+                "fit": {
+                  "$ref": "#/$defs/native_call_site"
+                },
+                "heldout_predict": {
+                  "$ref": "#/$defs/native_call_site"
+                },
+                "metric": {
+                  "$ref": "#/$defs/native_call_site"
+                },
+                "test_predict": {
+                  "$ref": "#/$defs/native_call_site"
+                },
+                "output": {
+                  "$ref": "#/$defs/native_call_site"
+                },
+                "refit": {
+                  "$ref": "#/$defs/native_call_site"
+                },
+                "output_copy": {
+                  "$ref": "#/$defs/native_call_site"
+                }
+              }
+            },
+            "variables": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "model",
+                "row_ids",
+                "all_target",
+                "train_features",
+                "train_target",
+                "validation_features",
+                "validation_target",
+                "validation_prediction",
+                "test_ids",
+                "test_features",
+                "test_prediction",
+                "output_frame",
+                "all_features"
+              ],
+              "properties": {
+                "model": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                },
+                "row_ids": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                },
+                "all_target": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                },
+                "train_indices": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                },
+                "validation_indices": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                },
+                "train_features": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*(\\[[A-Za-z_][A-Za-z0-9_]*\\])?$"
+                },
+                "train_target": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*(\\[[A-Za-z_][A-Za-z0-9_]*\\])?$"
+                },
+                "validation_features": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*(\\[[A-Za-z_][A-Za-z0-9_]*\\])?$"
+                },
+                "validation_target": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*(\\[[A-Za-z_][A-Za-z0-9_]*\\])?$"
+                },
+                "validation_prediction": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                },
+                "metric": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                },
+                "test_ids": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                },
+                "test_features": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                },
+                "test_prediction": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                },
+                "output_frame": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                },
+                "all_features": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                }
+              }
+            },
+            "resource": {
+              "type": "string",
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+            },
+            "train_csv": {
+              "type": "string",
+              "minLength": 1
+            },
+            "sample_csv": {
+              "type": "string",
+              "minLength": 1
+            },
+            "output_csv": {
+              "type": "string",
+              "minLength": 1
+            },
+            "id_column": {
+              "type": "string",
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+            },
+            "target_column": {
+              "type": "string",
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+            },
+            "feature_key": {
+              "type": "string",
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+            },
+            "metric_symbol": {
+              "type": "string",
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+            },
+            "data_layout": {
+              "const": "seti_npy"
+            },
+            "scope": {
+              "type": "string",
+              "pattern": "^(<module>|[A-Za-z_][A-Za-z0-9_]*)$"
+            },
+            "secondary_output_csv": {
+              "type": "string",
+              "minLength": 1
+            },
+            "population_selection": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "symbol", "call_site", "frame", "selected_indices"],
+              "properties": {
+                "kind": {"const": "sklearn_stratified_index_cap"},
+                "symbol": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"},
+                "call_site": {"$ref": "#/$defs/native_call_site"},
+                "frame": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"},
+                "selected_indices": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"}
+              }
+            },
+            "replacement_estimator": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["factory", "call_site"],
+              "properties": {
+                "factory": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"},
+                "call_site": {"$ref": "#/$defs/native_call_site"}
+              }
+            },
+            "split": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "kind",
+                "symbol",
+                "call_site"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "sklearn_train_test_split"
+                },
+                "symbol": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                },
+                "call_site": {
+                  "$ref": "#/$defs/native_call_site"
+                }
+              }
+            },
+            "estimator": {
+              "type": "string",
+              "enum": [
+                "HistGradientBoostingClassifier",
+                "ExtraTreesClassifier"
+              ]
+            }
+          },
+          "allOf": [
+            {
+              "if": {
+                "required": [
+                  "split"
+                ]
+              },
+              "then": {
+                "properties": {
+                  "variables": {
+                    "not": {
+                      "anyOf": [
+                        {
+                          "required": [
+                            "train_indices"
+                          ]
+                        },
+                        {
+                          "required": [
+                            "validation_indices"
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                }
+              },
+              "else": {
+                "properties": {
+                  "variables": {
+                    "required": [
+                      "train_indices",
+                      "validation_indices"
+                    ]
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "native_cpu_workflow": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "native_program"
+      ],
+      "properties": {
+        "native_program": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "loader",
+            "program",
+            "call_sites",
+            "variables",
+            "resource",
+            "train_csv",
+            "sample_csv",
+            "output_csv",
+            "id_column",
+            "target_column",
+            "feature_key",
+            "metric_symbol",
+            "data_layout"
+          ],
+          "properties": {
+            "kind": {
+              "const": "cpu_fit"
+            },
+            "loader": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "path",
+                "symbol"
+              ],
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "symbol": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                }
+              }
+            },
+            "program": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "path"
+              ],
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            },
+            "call_sites": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "preparation_capture",
+                "fit",
+                "heldout_predict",
+                "metric",
+                "test_predict",
+                "output"
+              ],
+              "properties": {
+                "preparation_capture": {
+                  "$ref": "#/$defs/native_call_site"
+                },
+                "fit": {
+                  "$ref": "#/$defs/native_call_site"
+                },
+                "heldout_predict": {
+                  "$ref": "#/$defs/native_call_site"
+                },
+                "metric": {
+                  "$ref": "#/$defs/native_call_site"
+                },
+                "test_predict": {
+                  "$ref": "#/$defs/native_call_site"
+                },
+                "output": {
+                  "$ref": "#/$defs/native_call_site"
+                }
+              }
+            },
+            "variables": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "model",
+                "row_ids",
+                "all_target",
+                "train_indices",
+                "validation_indices",
+                "train_features",
+                "train_target",
+                "validation_features",
+                "validation_target",
+                "validation_prediction",
+                "metric",
+                "test_ids",
+                "test_features",
+                "test_prediction",
+                "output_frame"
+              ],
+              "properties": {
+                "model": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                },
+                "row_ids": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                },
+                "all_target": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                },
+                "train_indices": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                },
+                "validation_indices": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                },
+                "train_features": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                },
+                "train_target": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                },
+                "validation_features": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                },
+                "validation_target": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                },
+                "validation_prediction": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                },
+                "metric": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                },
+                "test_ids": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                },
+                "test_features": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                },
+                "test_prediction": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                },
+                "output_frame": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                }
+              }
+            },
+            "resource": {
+              "type": "string",
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+            },
+            "train_csv": {
+              "type": "string",
+              "minLength": 1
+            },
+            "sample_csv": {
+              "type": "string",
+              "minLength": 1
+            },
+            "output_csv": {
+              "type": "string",
+              "minLength": 1
+            },
+            "id_column": {
+              "type": "string",
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+            },
+            "target_column": {
+              "type": "string",
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+            },
+            "feature_key": {
+              "type": "string",
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+            },
+            "metric_symbol": {
+              "type": "string",
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+            },
+            "data_layout": {
+              "const": "seti_npy"
+            }
+          }
+        }
+      }
+    },
+    "submission": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "kind",
+        "entrypoint",
+        "code_files",
+        "worker",
+        "dependencies",
+        "resources",
+        "paths",
+        "inputs",
+        "settings",
+        "pipeline"
+      ],
+      "properties": {
+        "workflow": {"$ref": "#/$defs/native_workflow"},
+        "version": {"const": 1},
+        "kind": {"enum": ["pytorch", "cpu"]},
+        "entrypoint": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*$"
+        },
+        "code_files": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path", "sha256"],
+            "properties": {
+              "path": {"type": "string", "minLength": 1},
+              "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"}
+            }
+          }
+        },
+        "worker": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id", "environment_id", "python_executable", "python_version"],
+          "properties": {
+            "id": {"type": "string", "minLength": 1},
+            "environment_id": {"type": "string", "minLength": 1},
+            "python_executable": {"type": "string", "minLength": 1},
+            "python_version": {"type": "string", "minLength": 1}
+          }
+        },
+        "dependencies": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "version"],
+            "properties": {
+              "name": {"type": "string", "minLength": 1},
+              "version": {"type": "string", "minLength": 1},
+              "import_name": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_.]*$"},
+              "required": {"type": "boolean", "default": true}
+            }
+          }
+        },
+        "resources": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "kind", "path"],
+            "properties": {
+              "name": {"type": "string", "minLength": 1},
+              "kind": {"enum": ["dataset", "metadata", "checkpoint", "tokenizer", "cache"]},
+              "path": {"type": "string", "minLength": 1},
+              "required": {"type": "boolean", "default": true},
+              "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+              "version": {"type": "string", "minLength": 1},
+              "version_file": {"type": "string", "minLength": 1},
+              "startup_read": {"type": "boolean"}
+            },
+            "dependentRequired": {"version": ["version_file"], "version_file": ["version"]}
+          }
+        },
+        "paths": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["workdir", "output_dir", "scratch_dir"],
+          "properties": {
+            "workdir": {"type": "string", "minLength": 1},
+            "output_dir": {"type": "string", "minLength": 1},
+            "scratch_dir": {"type": "string", "minLength": 1}
+          }
+        },
+        "inputs": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["source", "features", "target"],
+          "properties": {
+            "source": {"enum": ["files", "procedural"]},
+            "features": {
+              "type": "object",
+              "minProperties": 1,
+              "additionalProperties": {"$ref": "#/$defs/submission_tensor"}
+            },
+            "target": {"oneOf": [{"$ref": "#/$defs/submission_target"}, {"type": "null"}]}
+          }
+        },
+        "settings": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["seed", "train_batch_size", "cpu_batch_size", "precision", "device", "parameters"],
+          "properties": {
+            "seed": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+            "train_batch_size": {"type": "integer", "minimum": 1},
+            "cpu_batch_size": {"type": "integer", "minimum": 1},
+            "train_accumulation_steps": {"type": "integer", "minimum": 1},
+            "cpu_accumulation_steps": {"type": "integer", "minimum": 1, "maximum": 64},
+            "cpu_validation_batch_size": {"type": "integer", "minimum": 1},
+            "cpu_execute_full_workflow": {"type": "boolean", "default": false},
+            "precision": {"enum": ["fp32", "fp16", "bf16", "tf32", "fp8", "nvfp4"]},
+            "device": {"type": "string", "pattern": "^(cpu|cuda(:[0-9]+)?)$"},
+            "parameters": {"type": "object"}
+          }
+        },
+        "pipeline": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["dataset", "transform", "collate", "model"],
+          "properties": {
+            "dataset": {
+              "type": "string",
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*$"
+            },
+            "transform": {
+              "type": "string",
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*$"
+            },
+            "collate": {
+              "type": "string",
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*$"
+            },
+            "model": {
+              "type": "string",
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*$"
+            },
+            "optimizer": {
+              "type": "string",
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*$"
+            },
+            "forward": {
+              "type": "string",
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*$"
+            },
+            "loss": {
+              "type": "string",
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*$"
+            },
+            "fit": {
+              "type": "string",
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*$"
+            },
+            "predict": {
+              "type": "string",
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*$"
+            },
+            "validation_dataset": {
+              "type": "string",
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*$"
+            },
+            "validation_transform": {
+              "type": "string",
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*$"
+            },
+            "validation_collate": {
+              "type": "string",
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*$"
+            },
+            "validation_predict": {
+              "type": "string",
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*$"
+            },
+            "validation_metric": {
+              "type": "string",
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*$"
+            }
+          }
+        },
+        "target_environment": {"$ref": "#/$defs/target_environment"},
+        "requirements": {"$ref": "#/$defs/target_requirements"},
+        "operators": {
+          "type": "object",
+          "propertyNames": {"pattern": "^[A-Za-z_][A-Za-z0-9_]*$"},
+          "additionalProperties": {"$ref": "#/$defs/submission_operator"}
+        },
+        "code_root": {"type": "string", "minLength": 1},
+        "callable_files": {"type": "object", "additionalProperties": {"type": "string", "minLength": 1}}
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"kind": {"const": "pytorch"}}},
+          "then": {"properties": {"pipeline": {"required": ["optimizer", "forward", "loss"]}}},
+          "else": {"properties": {"pipeline": {"required": ["fit", "predict"]}}}
+        }
+      ]
+    },
+    "target_environment": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "device": {"enum": ["cpu", "cuda"]},
+        "worker": {"$ref": "#/$defs/submission/properties/worker"},
+        "collection": {
+          "type": "object", "additionalProperties": false,
+          "properties": {
+            "status": {"enum": ["ok", "failed"]},
+            "source": {"type": "string"}, "error": {"type": "string"},
+            "missing": {"type": "string"}
+          }
+        },
+        "gpu": {
+          "type": "object", "additionalProperties": false,
+          "properties": {
+            "name": {"type": "string"}, "uuid": {"type": "string"},
+            "index": {"type": "string"}, "compute_capability": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+$"}
+          }
+        },
+        "software": {"type": "object", "additionalProperties": {"type": ["string", "null"]}},
+        "platform": {
+          "type": "object", "additionalProperties": false,
+          "properties": {"os": {"enum": ["linux", "windows"]}}
+        },
+        "binaries": {"$ref": "#/$defs/target_binaries"}
+      }
+    },
+    "target_requirements": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "gpu": {
+          "type": "object", "additionalProperties": false,
+          "properties": {
+            "min_compute_capability": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+$"},
+            "allowed_compute_capabilities": {"type": "array", "minItems": 1, "uniqueItems": true,
+              "items": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+$"}}
+          }
+        },
+        "features": {"type": "array", "items": {
+          "type": "object", "additionalProperties": false, "required": ["name", "backend", "operation"],
+          "properties": {
+            "name": {"type": "string", "minLength": 1},
+            "backend": {"type": "string", "minLength": 1},
+            "operation": {"enum": ["training", "inference", "forward"]},
+            "config": {"type": "object", "additionalProperties": {"type": ["boolean", "string", "number"]}}
+          }
+        }},
+        "software": {"type": "array", "items": {
+          "type": "object", "additionalProperties": false, "required": ["name"],
+          "properties": {
+            "name": {"type": "string", "minLength": 1},
+            "min_version": {"type": "string", "pattern": "^[0-9]+(\\.[0-9]+)*$"},
+            "max_version": {"type": "string", "pattern": "^[0-9]+(\\.[0-9]+)*$"},
+            "phase": {"enum": ["build", "runtime"]}
+          }
+        }},
+        "binaries": {"type": "boolean"}
+      }
+    },
+    "target_binaries": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "name": {"type": "string"}, "complete": {"type": "boolean"},
+        "cubins": {"type": "array", "items": {"type": "string", "pattern": "^sm_[0-9]+[a-z]?$"}},
+        "ptx": {"type": "array", "items": {
+          "type": "object", "additionalProperties": false, "required": ["target"],
+          "properties": {
+            "target": {"type": "string", "pattern": "^compute_[0-9]+[a-z]?$"},
+            "min_driver": {"type": "string", "pattern": "^[0-9]+(\\.[0-9]+)*$"}
+          }
+        }},
+        "kernels": {"type": "array", "items": {"$ref": "#/$defs/target_binaries"}}
+      }
+    },
+    "submission_operator": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["implementation", "cpu_reference", "inputs", "gradient_inputs"],
+      "properties": {
+        "implementation": {"$ref": "#/$defs/submission/properties/entrypoint"},
+        "cpu_reference": {"$ref": "#/$defs/submission/properties/entrypoint"},
+        "inputs": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["shape", "dtype"],
+            "properties": {
+              "shape": {"type": "array", "items": {"type": ["integer", "null"], "minimum": 0}},
+              "dtype": {"enum": ["bool", "uint8", "int8", "int16", "int32", "int64", "float16", "float32", "float64", "bfloat16"]}
+            }
+          }
+        },
+        "gradient_inputs": {
+          "type": "array", "uniqueItems": true,
+          "items": {"type": "integer", "minimum": 0}
+        },
+        "metadata": {
+          "type": "object", "additionalProperties": false, "required": ["output_like"],
+          "properties": {"output_like": {"type": "integer", "minimum": 0}}
+        }
+      }
+    },
+    "submission_tensor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["shape", "dtype"],
+      "properties": {
+        "shape": {
+          "type": "array",
+          "items": {"oneOf": [{"const": "batch"}, {"type": "integer", "minimum": 1}, {"type": "null"}]}
+        },
+        "dtype": {
+          "enum": [
+            "bool",
+            "uint8",
+            "int8",
+            "int16",
+            "int32",
+            "int64",
+            "float16",
+            "float32",
+            "float64",
+            "bfloat16",
+            "string",
+            "dataframe"
+          ]
+        }
+      }
+    },
+    "submission_target": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["shape", "dtype", "convention"],
+      "properties": {
+        "shape": {
+          "type": "array",
+          "items": {"oneOf": [{"const": "batch"}, {"type": "integer", "minimum": 1}]}
+        },
+        "dtype": {
+          "enum": [
+            "bool",
+            "uint8",
+            "int8",
+            "int16",
+            "int32",
+            "int64",
+            "float16",
+            "float32",
+            "float64",
+            "bfloat16",
+            "string"
+          ]
+        },
+        "convention": {"enum": ["regression", "class_index", "binary", "multilabel", "one_hot"]},
+        "num_classes": {"type": "integer", "minimum": 1},
+        "minimum": {"type": "number"},
+        "maximum": {"type": "number"},
+        "ignore_index": {"type": "integer"}
+      }
+    },
+    "data_dependency": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["operation", "depends_on", "fallback"],
+      "properties": {
+        "operation": {"enum": ["aten.nonzero.default", "aten._local_scalar_dense.default", "torch.Tensor.numpy"]},
+        "metadata_path": {"const": "model.forward"},
+        "fallback": {"const": "real_cpu"},
+        "depends_on": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path", "dtype", "shape"],
+            "properties": {
+              "path": {
+                "type": "array",
+                "minItems": 1,
+                "items": {"oneOf": [
+                  {"type": "string", "minLength": 1},
+                  {"type": "integer", "minimum": 0}
+                ]}
+              },
+              "dtype": {"enum": ["bool", "uint8", "int8", "int16", "int32", "int64", "float16", "float32", "float64", "bfloat16"]},
+              "shape": {
+                "type": "array",
+                "minItems": 1,
+                "items": {"oneOf": [
+                  {"const": "batch"}, {"type": "integer", "minimum": 1}
+                ]}
+              }
+            }
+          }
+        }
+      }
+    },
     "shape": {
       "type": "array",
       "minItems": 1,

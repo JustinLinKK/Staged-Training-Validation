@@ -1,143 +1,129 @@
 # Staged Training Validation
 
-CPU-first preflight checks for generated PyTorch training candidates. Give the checker a
-candidate manifest and a small representative fixture; receive a structured diagnostic report
-before spending a full GPU allocation.
+Validate a generated training job's launch contract and bounded CPU startup before GPU execution.
+The checker follows the declared real data preparation, model, loss and optimizer, or the real
+fit/predict path for CPU algorithms. It does not initialize or execute a GPU.
 
-**Paper software release: v0.2.1.** Install from this repository or a built wheel. This project
-is not published to PyPI; the public `model-preflight` PyPI project is unrelated.
+The current workflow enables reduced workloads and speculative static admission by default.
+`submit()` shares **four concurrent checks** in one host process. Each request has a **300-second
+total budget**, including waiting for a slot. A provisional result permits queuing while the same
+check continues in the background.
 
-[Documentation wiki](docs/README.md) · [Installation](docs/installation.md) ·
-[Agent integration](docs/agent-integration.md) · [Paper release and evidence](docs/paper-release.md) ·
-[Changelog](CHANGELOG.md)
+[Agent integration](docs/agent-integration.md) · [Manifest and submission contract](docs/manifest.md) ·
+[Diagnostics](docs/diagnostics.md) · [Development](docs/development.md)
 
 ## Install
 
-Use Python 3.10+ on Linux or WSL2, preferably in a virtual environment. From a clone:
+Use Python 3.10+ on Linux or WSL2, the intended candidate environment and working bubblewrap
+user namespaces. Install the candidate's dependencies and make its declared assets available.
+The public PyPI package named `model-preflight` is unrelated; install this repository:
 
 ```bash
-git clone https://github.com/JustinLinKK/nn-model-preflight-checker.git
-cd nn-model-preflight-checker
-git checkout v0.2.1
-python -m pip install .
+git clone https://github.com/JustinLinKK/Staged-Training-Validation.git
+cd Staged-Training-Validation
+python -m pip install -e .
 ```
 
-Or install the paper release directly, without managing a checkout:
+Pin a commit in production. The Python import and executable names remain `model_preflight`
+and `model-preflight`. No package download or dataset substitution occurs during candidate startup.
+
+## Quickstart
+
+Generate a contract for the included synthetic CPU demonstration in the current environment:
 
 ```bash
-python -m pip install "git+https://github.com/JustinLinKK/nn-model-preflight-checker.git@v0.2.1"
+python -m pip install numpy  # dependency of this demonstration
+python examples/shared_startup/prepare.py --output /tmp/preflight-demo/manifest.json
+model-preflight check /tmp/preflight-demo/manifest.json --report /tmp/preflight-demo/report.json
 ```
 
-A compatible PyTorch installation is reused. For a new CPU-only environment, install PyTorch
-from its CPU index before installing this package; see [installation options](docs/installation.md).
-Candidate-specific dependencies are supplied by the calling environment.
-
-## Run a check
-
-From the repository, run the included synthetic example:
-
-```bash
-model-preflight check examples/image_classification/preflight.yaml --report report.json
-```
-
-From any installed environment, use your own manifest:
-
-```python
-from model_preflight import check
-
-report = check("preflight.yaml")
-print(report.overall_status.value)
-print(report.gpu_submission_recommended)
-```
-
-The manifest names a `module:CandidateAdapter`; the adapter builds the model, optimizer,
-training/validation batches, and real loss. See the [adapter contract](docs/adapter-api.md) and
-[manifest reference](docs/manifest.md). Runtime imports and execution stay in fresh worker
-processes. The controller never imports candidate code.
-
-## Speculative integration
+This demonstration verifies setup and interfaces, not corpus accuracy, real model quality or CUDA.
+For production, provide the complete [shared submission contract](docs/manifest.md) with real
+resources and the same callable hooks used by training.
 
 ```python
 from model_preflight import submit
 
-submission = submit("preflight.yaml")
-print(submission.initial.status)  # STATIC_PASS, or an immediate terminal rejection
-# The framework can queue the candidate and continue working here.
-current = submission.poll()      # nonblocking
-final = submission.completion.result()  # wait only when the final decision is needed
+handle = submit("preflight.yaml")
+print(handle.initial.status, handle.initial.admission_allowed)
+# Continue agent work and GPU queuing when admission_allowed is true.
+update = handle.poll()  # nonblocking; inspect update.terminal
+# When the corresponding GPU job finishes, fails or is discarded:
+handle.cancel("gpu_job_finished")
 ```
 
-For CPU container workers, stream the same lifecycle as JSON lines:
+Use `PreflightService(max_workers=4)` when explicitly owning a service's lifecycle, and call
+`service.close()` on shutdown. Share a service across nodes; separate Python processes need
+an external coordinator for a global limit. The service reserves each manifest's memory limit
+plus 1 GiB supervisor overhead, checks host availability and applies a 60 GiB aggregate ceiling.
+GPU scheduling concurrency is independent.
 
-```bash
-model-preflight check preflight.yaml --format events
-```
+A synchronous audit uses `from model_preflight import check; report = check("preflight.yaml")`.
+CLI event streaming uses `model-preflight check preflight.yaml --format events`. Neither path
+requires a training adapter to imitate a different model or algorithm.
 
-`STATIC_PASS` is provisional. The complete workflow later returns `FULL_PASS`, `FAIL`,
-`INCONCLUSIVE`, or `INTERNAL_ERROR`. The framework correlates request IDs with scheduler job
-IDs and handles late rejection. [Integration details](docs/agent-integration.md) cover Docker,
-immutable inputs, lost workers, and queue policy. Local package use avoids launching a Docker
-container per request; PyTorch worker startup and simulation costs remain.
+## Outcomes
 
-## Checking pipeline and options
+| Status | Admission | Interpretation |
+| --- | --- | --- |
+| `PASS` | Allowed | All applicable bounded CPU startup checks completed. |
+| `PASS_WITH_RISK` | Allowed | CPU obligations completed; explicit remaining risks require GPU execution. |
+| `PASS_INCONCLUSIVE` | Provisional | Launch prerequisites passed; required CPU evidence is still incomplete. |
+| `BLOCK_INCONCLUSIVE` | Blocked | A valid launch contract or trustworthy prerequisite evidence is unavailable. |
+| `FAIL` | Rejected | An established candidate defect or target incompatibility. |
 
-The full pipeline runs source and hardware checks, original-width construction and data
-contracts, all original-shape abstract scenarios, CPU training/backward/optimizer checks,
-validation, and an original-model memory estimate. See [architecture](docs/architecture.md).
+`PASS_INCONCLUSIVE` is never a startup certificate or a validated success. Stage-level
+`INCONCLUSIVE`, source `UNKNOWN`, raw diagnostics and the cause of missing coverage remain
+visible. A missing helper or dataset path blocks launch without implying an algorithm bug.
+Unsupported CPU sampling after valid prerequisites can retain provisional admission. Confirmed
+candidate or hardware failures take precedence over uncertainty elsewhere.
 
-```yaml
-execution:
-  max_workers: 4
-  cpu_threads: 1
-  shape_reduction:
-    mode: off
-```
+A pending speculative event has `terminal=false`. The initial event may already be terminal
+if checking finishes quickly. A completed unresolved event may also say `PASS_INCONCLUSIVE`,
+with `terminal=true`; use both fields. Event schema 2 replaces the old
+`STATIC_PASS` / `FULL_PASS` lifecycle. Existing report and stage evidence remain separately scoped.
 
-Concurrency is optional; both worker and thread counts default to one. Experimental
-[shape reduction](docs/shape-reduction.md) can shrink supported hidden widths after original-shape
-checks pass. It includes eligible Transformer feed-forward and Mamba-1 CPU paths. Unsupported
-structures retain original width. Reduction is **disabled by default**, and reduced success
-still requires original-width numerical validation.
+CLI exit codes are 0 for admitted statuses (including provisional), 10 for `FAIL`, 20 for
+`BLOCK_INCONCLUSIVE` or legacy inconclusive reports, 30 for an invalid outer manifest/profile,
+and 40 for an unreported CLI controller error. Consumers must inspect the report, not exit 0 alone.
 
-| Report outcome | CLI exit | Meaning |
-|---|---:|---|
-| `PASS` | 0 | Configured required CPU checks passed. |
-| `FAIL` | 10 | A candidate defect was reproduced. |
-| `INCONCLUSIVE` | 20 | Verification could not complete or establish a property. |
-| Invalid manifest/profile | 30 | Input contract failed before candidate execution. |
-| `INTERNAL_ERROR` | 40 | Checker infrastructure failed; not candidate blame. |
+## What runs
 
-Policy modes change scheduling recommendations: `audit` always recommends admission,
-`balanced` admits inconclusive results with a GPU-check requirement, and `strict` admits only
-`PASS`. A CPU pass does not establish CUDA correctness, GPU memory feasibility, mixed-precision
-stability, or distributed-training correctness. Keep a target-GPU canary.
+1. Validate code/helper hashes, dependencies, resource paths, worker identity, execution paths
+   and the shared submission contract without importing candidate code.
+2. Analyze declared source and check the intended target's hardware/software requirements.
+   A CPU check does not query its local GPU to guess the target. Established Ada/Blackwell,
+   CUDA/runtime/backend or precision incompatibilities reject the candidate.
+3. Publish the static snapshot and provisional admission decision when prerequisites permit.
+4. In an isolated CPU worker, execute bounded real preparation, collation and model construction,
+   then one neural forward/loss/backward/update or a small CPU fit/predict, followed by tiny validation.
+5. Preserve completed evidence, diagnostics, original/tested settings and the final admission state.
 
-## Docker and trust boundary
+Supported workload reductions are enabled by default. Set `execution.reduced_workload: false`
+to disable optional reductions; startup remains bounded and does not become full training.
+Declare algorithm-specific minimum samples and coupled model overrides in the contract instead
+of replacing the model or inventing inputs. The legacy full-workflow flag does not launch extra
+training, cross-validation, full-data refits or prediction export during default admission.
 
-Use the Python package directly for trusted local candidates. For untrusted generated code,
-keep the existing CPU container and runtime isolation controls:
+Runtime code sees CPU-only devices, private writable paths, read-only declared inputs and no
+network. `torch.cuda.is_available()` resolves to false in CPU startup. Custom CUDA operators need
+declared CPU references; successful CPU references do not certify the CUDA implementation.
+FP32 startup does not establish target precision numerics, convergence or full-data feasibility.
 
-```bash
-docker build -f docker/Dockerfile.cpu -t model-preflight:cpu .
-docker run --rm --init --network none --read-only --cap-drop ALL \
-  --security-opt no-new-privileges --pids-limit 128 --cpus 4 --memory 4g \
-  --tmpfs /tmp:rw,noexec,nosuid,size=1g \
-  --mount type=bind,src="$PWD/examples/image_classification",dst=/work,readonly \
-  model-preflight:cpu check /work/preflight.yaml --format events
-```
+The checker retains component diagnostics through `--only`, including source, hardware, abstract
+forward, construction and legacy adapter checks. These do not grant whole-job admission.
+The [adapter API](docs/adapter-api.md) is retained for component users; new agent integrations
+should use the shared contract and [current integration guide](docs/agent-integration.md).
 
-Subprocess limits alone are not a sandbox against hostile native code. See the
-[security model](docs/security.md). The separate root `Dockerfile` and root compatibility
-modules serve the [Lightning integration](README-lightning.md); they retain their existing
-paths and are not the `model_preflight` package API.
+## Framework responsibilities
 
-## Research and development
+Revalidate identities and target compatibility at dispatch. Revoke queued admission after a late
+`FAIL` or `BLOCK_INCONCLUSIVE`, record whether cancellation succeeded, and preserve the actual
+GPU result if the job already started. Any terminal execution outcome or superseded revision
+must cancel its unfinished CPU check. Do not restart the five-minute clock on queue waits.
 
-The [paper-release guide](docs/paper-release.md) separates measured results from limitations
-and links reproduction commands. Historical experiment results are not measurements of every
-later revision. In particular, the original shape-reduction acceptance gates failed; later
-auto-only audits do not establish universal numerical equivalence.
-
-Use [CITATION.cff](CITATION.cff) to cite the software, pin `v0.2.1` or its commit, and record the
-PyTorch version and execution settings. See [development](docs/development.md) for editable
-installation, tests, package validation, and the repository layout.
+Count provisional inconclusive admissions separately from validated passes. Classify checker,
+reconstruction/harness, candidate and dataset failures separately; exclude datasets only with
+evidence. Historical experiment totals and v0.2 paper artifacts describe their recorded versions,
+not this implementation. See [the integration guide](docs/agent-integration.md) for migration,
+reporting, MLEAgent hooks and regression controls.

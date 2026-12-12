@@ -7,24 +7,28 @@ protocol channel.
 
 from __future__ import annotations
 
-import errno
 import json
+import math
 import os
-import random
-import resource
+import socket
 import sys
 import tempfile
-import time
 import traceback
 from collections.abc import Callable
+from contextlib import AbstractContextManager, ExitStack, nullcontext
 from dataclasses import dataclass
+from functools import partial
+from numbers import Real
 from pathlib import Path
-from threading import Thread
 from typing import Any
 
 from model_preflight.core.diagnostics import Diagnostic
 from model_preflight.core.enums import Classification, Severity, StageName, StageStatus
-from model_preflight.execution.resource_limits import apply_resource_limits
+from model_preflight.execution.operator_contracts import (
+    ContractViolation,
+    abstract_contracts,
+    cuda_environment_unavailable,
+)
 from model_preflight.execution.worker_protocol import PROTOCOL_VERSION, WorkerResponse
 from model_preflight.reporting.stacktrace import compact_stacktrace
 
@@ -43,6 +47,13 @@ class CandidateRaised(Exception):
     trace: str
 
 
+@dataclass
+class AbstractFallback(Exception):
+    backend: str
+    raised: CandidateRaised
+    evidence: dict[str, Any]
+
+
 def _candidate_call(area: str, function: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
     try:
         return function(*args, **kwargs)
@@ -50,13 +61,27 @@ def _candidate_call(area: str, function: Callable[..., Any], *args: Any, **kwarg
         raise CandidateRaised(area, exc, traceback.format_exc()) from exc
 
 
-def _block_network(event: str, _args: tuple[Any, ...]) -> None:
+def _block_network(
+    event: str, args: tuple[Any, ...], *, ipc_root: Path | None = None,
+) -> None:
     if event in {"socket.connect", "socket.bind"}:
+        if (ipc_root is not None and len(args) >= 2
+                and isinstance(args[0], socket.socket) and args[0].family == socket.AF_UNIX
+                and isinstance(args[1], (str, bytes))):
+            address = os.fsdecode(args[1])
+            if address and "\0" not in address:
+                path = Path(address)
+                try:
+                    if path.is_absolute() and path.resolve().is_relative_to(ipc_root):
+                        return
+                except (OSError, ValueError):
+                    pass
         raise PermissionError("network access is disabled by Model Preflight")
 
 
 def _context(manifest: dict[str, Any], scenario: dict[str, Any], device: str) -> dict[str, Any]:
     return {
+        **manifest.get("scenarios", {}).get("parameters", {}),
         "manifest": manifest,
         "scenario": scenario,
         "device": device,
@@ -72,7 +97,27 @@ def _load(manifest: dict[str, Any]) -> Any:
         load_adapter,
         Path(manifest["candidate"]["root"]),
         manifest["candidate"]["adapter"],
+        manifest["candidate"].get("kind", "pytorch"),
     )
+
+
+def _validate_model(model: Any) -> None:
+    import torch
+
+    if not isinstance(model, torch.nn.Module):
+        raise ConfirmedFailure(
+            "CON001",
+            f"build_model returned {type(model).__name__}, expected torch.nn.Module",
+            {"returned_type": type(model).__name__},
+        )
+    missing = [name for name in ("_parameters", "_buffers", "_modules")
+               if name not in vars(model)]
+    if missing:
+        raise ConfirmedFailure(
+            "CON001", "build_model returned an uninitialized torch.nn.Module; "
+            "construct the model and call nn.Module.__init__ before returning it",
+            {"missing_module_state": missing},
+        )
 
 
 def _construct(
@@ -81,32 +126,26 @@ def _construct(
     *,
     optimizer: bool,
     device: str = "cpu",
-    runtime_evidence: dict[str, Any] | None = None,
-    reduction_allowed: bool = False,
 ) -> tuple[Any, Any, Any | None, dict[str, Any]]:
     import torch
 
     adapter = _load(manifest)
     context = _context(manifest, scenario, device)
     model = _candidate_call("construction", adapter.build_model, context)
-    if not isinstance(model, torch.nn.Module):
-        raise ConfirmedFailure(
-            "CON001",
-            f"build_model returned {type(model).__name__}, expected torch.nn.Module",
-            {"returned_type": type(model).__name__},
-        )
-    if runtime_evidence is not None:
-        settings = manifest["execution"].get("shape_reduction", {"mode": "off"})
-        if reduction_allowed and settings["mode"] == "auto":
-            from model_preflight.execution.shape_reduction import reduce_model
-
-            runtime_evidence["shape_reduction"] = reduce_model(model, adapter, context, settings)
-        else:
-            runtime_evidence["shape_reduction"] = {
-                "applied": False,
-                "execution_model": "original",
-                "reason": "off" if settings["mode"] == "off" else "prerequisites_not_passed",
-            }
+    _validate_model(model)
+    if (device == "cpu" and manifest.get("execution", {}).get("cpu_model_initialization", False)
+            and any(torch.nn.parameter.is_lazy(t)
+                    for t in [*model.parameters(), *model.buffers()])):
+        initial_scenario = {**scenario, "mode": "train",
+                            "batch_size": manifest["scenarios"]["train_batch_sizes"][0]}
+        initial_batch = _build_batch(adapter, manifest, initial_scenario, "cpu")
+        _validate_batch(initial_batch, manifest)
+        with torch.no_grad():
+            _candidate_call("initialization", adapter.training_step, model, initial_batch,
+                            _context(manifest, initial_scenario, "cpu"))
+        if any(torch.nn.parameter.is_lazy(t) for t in [*model.parameters(), *model.buffers()]):
+            raise CandidateRaised("initialization", NotImplementedError(
+                "CPU fixture did not initialize every lazy parameter and buffer"), "")
     parameters = list(model.parameters())
     trainable = [parameter for parameter in parameters if parameter.requires_grad]
     if not trainable:
@@ -145,15 +184,23 @@ def _construct(
         "model_type": f"{type(model).__module__}.{type(model).__qualname__}",
         "parameter_tensors": len(parameters),
         "trainable_parameter_tensors": len(trainable),
-        "parameter_count": sum(parameter.numel() for parameter in parameters),
-        "trainable_parameter_count": sum(parameter.numel() for parameter in trainable),
-        "parameter_bytes": sum(
-            parameter.numel() * parameter.element_size() for parameter in parameters
-        ),
-        "trainable_parameter_bytes": sum(
-            parameter.numel() * parameter.element_size() for parameter in trainable
-        ),
     }
+    uninitialized = sum(torch.nn.parameter.is_lazy(parameter) for parameter in parameters)
+    if uninitialized:
+        evidence["uninitialized_parameter_tensors"] = uninitialized
+    else:
+        evidence.update(
+            {
+                "parameter_count": sum(parameter.numel() for parameter in parameters),
+                "trainable_parameter_count": sum(parameter.numel() for parameter in trainable),
+                "parameter_bytes": sum(
+                    parameter.numel() * parameter.element_size() for parameter in parameters
+                ),
+                "trainable_parameter_bytes": sum(
+                    parameter.numel() * parameter.element_size() for parameter in trainable
+                ),
+            }
+        )
     if result_optimizer is not None:
         evidence["optimizer_type"] = (
             f"{type(result_optimizer).__module__}.{type(result_optimizer).__qualname__}"
@@ -173,6 +220,8 @@ def _describe(value: Any, depth: int = 0) -> Any:
             "dtype": str(value.dtype).removeprefix("torch."),
             "device": str(value.device),
             "requires_grad": value.requires_grad,
+            **({"layout": "sparse_coo", "nnz": value._nnz(),
+                "is_coalesced": value.is_coalesced()} if value.layout == torch.sparse_coo else {}),
         }
     if isinstance(value, dict):
         return {
@@ -191,10 +240,6 @@ def _describe(value: Any, depth: int = 0) -> Any:
 
 
 def _find_inputs_and_target(batch: Any) -> tuple[Any | None, Any | None]:
-    import torch
-
-    if isinstance(batch, torch.Tensor):
-        return batch, None
     if isinstance(batch, (tuple, list)):
         return (
             batch[0] if batch else None,
@@ -211,6 +256,8 @@ def _find_inputs_and_target(batch: Any) -> tuple[Any | None, Any | None]:
                     "images",
                     "image",
                     "pixel_values",
+                    "input_ids",
+                    "inputs_embeds",
                     "features",
                     "feats",
                 )
@@ -226,7 +273,18 @@ def _find_inputs_and_target(batch: Any) -> tuple[Any | None, Any | None]:
             ),
             None,
         )
+        if inputs is None:
+            import torch
+
+            fields = {key: value for key, value in batch.items()
+                      if key not in {"targets", "target", "labels", "label", "y"}}
+            if fields and all(isinstance(value, torch.Tensor) for value in fields.values()):
+                inputs = fields
         return inputs, target
+    import torch
+
+    if isinstance(batch, torch.Tensor):
+        return batch, None
     return None, None
 
 
@@ -292,7 +350,56 @@ def _build_batch(
             f"adapter does not define {method_name}",
             {},
         )
-    return _candidate_call("fixture", method, scenario, device)
+    batch = _candidate_call("fixture", method, scenario, device)
+    if manifest["candidate"].get("kind", "pytorch") == "pytorch":
+        import torch
+
+        inputs, target = _find_inputs_and_target(batch)
+        for name, value in (("inputs", inputs), ("target", target)):
+            shape = list(value.shape) if isinstance(value, torch.Tensor) else []
+            if shape and shape[0] != scenario["batch_size"]:
+                raise ConfirmedFailure(
+                    "DAT001", f"{name} batch size differs from the requested scenario",
+                    {"actual_shape": shape, "requested_batch_size": scenario["batch_size"]},
+                )
+    _validate_data_dependencies(batch, manifest, scenario)
+    return batch
+
+
+def _validate_data_dependencies(
+    batch: Any, manifest: dict[str, Any], scenario: dict[str, Any]
+) -> list[dict[str, Any]]:
+    contracts = manifest.get("execution", {}).get("data_dependent_shapes", [])
+    if not contracts:
+        return []
+    import torch
+
+    evidence = []
+    for contract in contracts:
+        observed = []
+        for dependency in contract["depends_on"]:
+            value = batch
+            for key in dependency["path"]:
+                if ((isinstance(value, dict) and key in value)
+                        or (isinstance(value, (list, tuple)) and isinstance(key, int)
+                            and 0 <= key < len(value))):
+                    value = value[key]
+                else:
+                    raise ConfirmedFailure(
+                        "DAT003", "declared dependency path is absent from the batch",
+                        {"path": dependency["path"]},
+                    )
+            shape = [scenario["batch_size"] if dim == "batch" else dim
+                     for dim in dependency["shape"]]
+            if (not isinstance(value, torch.Tensor) or list(value.shape) != shape
+                    or str(value.dtype).removeprefix("torch.") != dependency["dtype"]):
+                raise ConfirmedFailure(
+                    "DAT003", "dependency tensor metadata differs from the contract",
+                    {"declared": dependency, "observed": _describe(value)},
+                )
+            observed.append({"path": dependency["path"], "metadata": _describe(value)})
+        evidence.append({"operation": contract["operation"], "declared_dependencies": observed})
+    return evidence
 
 
 def _validate_batch(batch: Any, manifest: dict[str, Any]) -> dict[str, Any]:
@@ -307,6 +414,11 @@ def _validate_batch(batch: Any, manifest: dict[str, Any]) -> dict[str, Any]:
             {"batch_type": type(batch).__name__},
         )
     expected_rank = task.get("input_rank")
+    if expected_rank is not None and isinstance(inputs, dict):
+        raise CandidateRaised("fixture", NotImplementedError(
+            "input_rank is ambiguous for a multi-input mapping; "
+            "declare per-input metadata dependencies"
+        ), "")
     if expected_rank is not None and isinstance(inputs, torch.Tensor):
         actual_rank = max(0, inputs.ndim - 1)
         if actual_rank != expected_rank:
@@ -347,12 +459,6 @@ def _data_stage(manifest: dict[str, Any], scenario: dict[str, Any]) -> dict[str,
 def _check_tensor_finite(value: Any, code: str, message: str) -> None:
     import torch
 
-    if isinstance(value, dict):
-        for item in value.values():
-            _check_tensor_finite(item, code, message)
-    elif isinstance(value, (tuple, list)):
-        for item in value:
-            _check_tensor_finite(item, code, message)
     if isinstance(value, torch.Tensor) and not bool(torch.isfinite(value).all().item()):
         raise ConfirmedFailure(
             code,
@@ -361,15 +467,37 @@ def _check_tensor_finite(value: Any, code: str, message: str) -> None:
         )
 
 
+def _precision_cast_checks(values: list[Any], precisions: list[str]) -> list[dict[str, Any]]:
+    """Probe representability of observed CPU values, not GPU arithmetic."""
+    import torch
+
+    results = []
+    for precision in precisions:
+        dtype = {"fp16": torch.float16, "bf16": torch.bfloat16}.get(precision)
+        if dtype is None:
+            continue
+        overflow = underflow = 0
+        for value in values:
+            if not isinstance(value, torch.Tensor) or not value.is_floating_point():
+                continue
+            detached = value.detach()
+            converted = detached.to(dtype=dtype)
+            overflow += int((torch.isfinite(detached) & ~torch.isfinite(converted)).sum().item())
+            underflow += int(((detached != 0) & (converted == 0)).sum().item())
+        results.append({"precision": precision, "overflow_values": overflow,
+                        "underflow_to_zero_values": underflow,
+                        "status": "RISK" if overflow or underflow else "PASS",
+                        "scope": "casts of observed CPU output, loss and gradients only"})
+    return results
+
+
 def _cpu_training_stage(
-    manifest: dict[str, Any], scenario: dict[str, Any],
-    runtime_evidence: dict[str, Any] | None = None, reduction_allowed: bool = False,
+    manifest: dict[str, Any], scenario: dict[str, Any]
 ) -> dict[str, Any]:
     import torch
 
     adapter, model, optimizer, evidence = _construct(
-        manifest, scenario, optimizer=True, runtime_evidence=runtime_evidence,
-        reduction_allowed=reduction_allowed,
+        manifest, scenario, optimizer=True
     )
     assert optimizer is not None
     batch = _build_batch(adapter, manifest, scenario, "cpu")
@@ -377,11 +505,11 @@ def _cpu_training_stage(
     _candidate_call("training", model.train)
     steps = 2 if manifest["scenarios"].get("stateful_two_steps", False) else 1
     final_loss = None
+    precision_checks: list[dict[str, Any]] = []
     captured_outputs: list[Any] = []
     output_handle = model.register_forward_hook(
         lambda _module, _inputs, output: captured_outputs.append(output)
     )
-    execution_started = time.monotonic()
     try:
         for _ in range(steps):
             captured_outputs.clear()
@@ -448,45 +576,49 @@ def _cpu_training_stage(
                         f"gradient for {name} is non-finite",
                         {"parameter": name, "shape": list(parameter.shape)},
                     )
+            precision_checks.extend(_precision_cast_checks(
+                [loss, *(_output_tensor(output) for output in captured_outputs),
+                 *(parameter.grad for parameter in with_grad.values())],
+                manifest["scenarios"].get("precision", ["fp32"]),
+            ))
             _candidate_call("optimizer_step", optimizer.step)
             for name, parameter in model.named_parameters():
                 _check_tensor_finite(
-                    parameter, "NUM001", f"parameter {name} is non-finite after optimizer step"
+                    parameter, "NUM003", f"parameter {name} is non-finite after step"
                 )
-            _check_tensor_finite(optimizer.state, "NUM001", "optimizer state is non-finite")
             final_loss = float(loss.detach().cpu().item())
     finally:
         output_handle.remove()
-        if runtime_evidence is not None:
-            runtime_evidence["workflow_seconds"] = time.monotonic() - execution_started
     evidence.update(
         {
             "loss": final_loss,
             "steps": steps,
             "batch": _describe(batch),
             "parameters_with_gradients": len(with_grad),
+            "precision": {
+                "scenario_precision": scenario.get("precision", "fp32"),
+                "parameter_dtypes": sorted({str(p.dtype) for p in model.parameters()}),
+                "loss_dtype": str(loss.dtype),
+                "cast_checks": precision_checks,
+                "target_numerics": "NOT_RUN",
+            },
         }
     )
     return evidence
 
 
 def _validation_stage(
-    manifest: dict[str, Any], scenario: dict[str, Any],
-    runtime_evidence: dict[str, Any] | None = None, reduction_allowed: bool = False,
+    manifest: dict[str, Any], scenario: dict[str, Any]
 ) -> dict[str, Any]:
     import torch
 
-    adapter, model, _, evidence = _construct(
-        manifest, scenario, optimizer=False, runtime_evidence=runtime_evidence,
-        reduction_allowed=reduction_allowed,
-    )
+    adapter, model, _, evidence = _construct(manifest, scenario, optimizer=False)
     validation_step = getattr(adapter, "validation_step", None)
     if not callable(validation_step):
         raise ConfirmedFailure("VAL001", "adapter does not define validation_step", {})
     batch = _build_batch(adapter, manifest, scenario, "cpu", validation=True)
     _validate_batch(batch, manifest)
     _candidate_call("validation", model.eval)
-    execution_started = time.monotonic()
     with torch.no_grad():
         output = _candidate_call(
             "validation",
@@ -495,18 +627,133 @@ def _validation_stage(
             batch,
             _context(manifest, scenario, "cpu"),
         )
-    _check_tensor_finite(output, "NUM001", "validation output is non-finite")
+    if isinstance(output, torch.Tensor):
+        _check_tensor_finite(output, "NUM001", "validation output is non-finite")
     _validate_output_contract(output, manifest)
     evidence["batch"] = _describe(batch)
     evidence["validation_output"] = _describe(output)
-    if runtime_evidence is not None:
-        runtime_evidence["workflow_seconds"] = time.monotonic() - execution_started
+    return evidence
+
+
+def _shape(value: Any) -> list[int]:
+    if hasattr(value, "shape"):
+        return list(value.shape)
+    if isinstance(value, (list, tuple)):
+        item_shape = _shape(value[0]) if value else []
+        if any(_shape(item) != item_shape for item in value):
+            return [len(value)]
+        return [len(value), *item_shape]
+    return []
+
+
+def _batch_contract(
+    batch: Any, manifest: dict[str, Any], scenario: dict[str, Any]
+) -> dict[str, Any]:
+    inputs, target = (
+        _find_inputs_and_target(batch) if isinstance(batch, (tuple, list, dict)) else (batch, None)
+    )
+    shape = _shape(inputs)
+    if not shape or shape[0] != scenario["batch_size"]:
+        raise ConfirmedFailure(
+            "DAT001", "CPU inputs must contain the requested number of samples",
+            {"input_shape": shape, "batch_size": scenario["batch_size"]},
+        )
+    if target is not None and _shape(target)[:1] != shape[:1]:
+        raise ConfirmedFailure("DAT002", "CPU input and target sample counts differ", {})
+    task = manifest["task"]
+    if task.get("input_rank") is not None and len(shape) - 1 != task["input_rank"]:
+        raise ConfirmedFailure("SHP001", "CPU input rank does not match the contract", {})
+    if task.get("target_dtype") is not None:
+        dtype = str(getattr(target, "dtype", "")).removeprefix("torch.")
+        if dtype != task["target_dtype"]:
+            raise ConfirmedFailure("DAT002", "CPU target dtype does not match the contract", {})
+    return {"input_shape": shape, "target_shape": _shape(target)}
+
+
+def _finite_output(value: Any) -> None:
+    if hasattr(value, "tolist"):
+        value = value.tolist()
+    if isinstance(value, (list, tuple)):
+        if not value:
+            raise ConfirmedFailure("OUT001", "CPU output is empty", {})
+        if any(_shape(item) != _shape(value[0]) for item in value):
+            raise ConfirmedFailure("SHP003", "CPU output rows have inconsistent shapes", {})
+        for item in value:
+            _finite_output(item)
+    elif not isinstance(value, Real):
+        raise ConfirmedFailure("OUT001", "CPU output must contain numeric values", {})
+    elif not math.isfinite(value):
+        raise ConfirmedFailure("NUM001", "CPU output is non-finite", {})
+
+
+def _cpu_algorithm_stage(
+    manifest: dict[str, Any], scenario: dict[str, Any], stage: str
+) -> dict[str, Any]:
+    adapter = _load(manifest)
+    context = _context(manifest, scenario, "cpu")
+    if stage == "data_contract":
+        batch = _build_batch(adapter, manifest, scenario, "cpu")
+        return {"batch": _batch_contract(batch, manifest, scenario)}
+
+    model = _candidate_call("construction", adapter.build_model, context)
+    if model is None:
+        raise ConfirmedFailure("CON001", "build_model returned None for a CPU algorithm", {})
+    evidence: dict[str, Any] = {
+        "candidate_kind": "cpu",
+        "model_type": f"{type(model).__module__}.{type(model).__qualname__}",
+    }
+    if stage == "construction":
+        return evidence
+
+    # Validation workers are fresh: fit the normal fixture before predicting,
+    # including when validating a partial final batch. Never fit on validation data.
+    train_scenario = {**scenario, "mode": "train"}
+    if stage == "validation":
+        train_scenario["batch_size"] = manifest["scenarios"]["train_batch_sizes"][0]
+        train_scenario["shape_name"] = next(
+            iter(manifest["scenarios"].get("input_shapes", {})), "default"
+        )
+    batch = _build_batch(adapter, manifest, train_scenario, "cpu")
+    evidence["batch"] = _batch_contract(batch, manifest, train_scenario)
+    steps = 2 if manifest["scenarios"].get("stateful_two_steps", False) else 1
+    for _ in range(steps):
+        result = _candidate_call(
+            "cpu_algorithm", adapter.training_step, model, batch,
+            _context(manifest, train_scenario, "cpu"),
+        )
+        if result is not None:
+            if _shape(result):
+                raise ConfirmedFailure("LOS001", "CPU training metric must be scalar or None", {})
+            _finite_output(result)
+    evidence["steps"] = steps
+    if stage == "validation":
+        batch = _build_batch(adapter, manifest, scenario, "cpu", validation=True)
+        evidence["validation_batch"] = _batch_contract(batch, manifest, scenario)
+        output = _candidate_call("validation", adapter.validation_step, model, batch, context)
+        shape = _shape(output)
+        if not shape or shape[0] != scenario["batch_size"]:
+            raise ConfirmedFailure(
+                "OUT001", "CPU validation must return one prediction per sample",
+                {"output_shape": shape, "batch_size": scenario["batch_size"]},
+            )
+        dimension = manifest["task"].get("output_class_dimension")
+        classes = manifest["task"].get("num_classes")
+        if (
+            dimension is not None and classes is not None
+            and (not -len(shape) <= dimension < len(shape) or shape[dimension] != classes)
+        ):
+            raise ConfirmedFailure("OUT001", "CPU output class dimension is incorrect", {})
+        _finite_output(output)
+        evidence["prediction_shape"] = shape
     return evidence
 
 
 def _export_inputs(batch: Any) -> tuple[tuple[Any, ...], dict[str, Any]] | None:
     import torch
 
+    if isinstance(batch, dict) and ("input_ids" in batch or "inputs_embeds" in batch):
+        names = ("input_ids", "inputs_embeds", "attention_mask", "token_type_ids", "position_ids")
+        return (), {key: batch[key] for key in names if key in batch}
     inputs, _ = _find_inputs_and_target(batch)
     if isinstance(inputs, torch.Tensor):
         return (inputs,), {}
@@ -538,10 +785,7 @@ def _abstract_meta_stage(
     context = _context(manifest, scenario, "meta")
     with torch.device("meta"):
         model = _candidate_call("construction", adapter.build_model, context)
-    if not isinstance(model, torch.nn.Module):
-        raise ConfirmedFailure(
-            "CON001", "build_model did not return torch.nn.Module", {}
-        )
+    _validate_model(model)
     model = model.to("meta")
     batch = _build_batch(adapter, manifest, scenario, "meta")
     _validate_batch(batch, manifest)
@@ -613,8 +857,16 @@ def _abstract_meta_stage(
 
 
 def _unsupported_abstract(raised: CandidateRaised) -> bool:
+    try:
+        from torch._subclasses.fake_tensor import UnsupportedOperatorException
+    except ImportError:
+        pass
+    else:
+        if isinstance(raised.original, UnsupportedOperatorException):
+            return True
     message = str(raised.original).lower()
-    return isinstance(raised.original, NotImplementedError) or any(
+    return (_dynamic_shape_operation(raised) is not None
+            or isinstance(raised.original, NotImplementedError)) or any(
         term in message
         for term in (
             "no meta",
@@ -622,8 +874,25 @@ def _unsupported_abstract(raised: CandidateRaised) -> bool:
             "fake tensor",
             "not implemented",
             "data-dependent",
+            "couldn't swap",
         )
     )
+
+
+def _dynamic_shape_operation(raised: CandidateRaised) -> str | None:
+    if (isinstance(raised.original, RuntimeError)
+            and str(raised.original) == ".numpy() is not supported for tensor subclasses."):
+        return "torch.Tensor.numpy"
+    try:
+        from torch._subclasses.fake_tensor import (
+            DataDependentOutputException,
+            DynamicOutputShapeException,
+        )
+    except ImportError:
+        return None
+    if isinstance(raised.original, (DynamicOutputShapeException, DataDependentOutputException)):
+        return str(raised.original.func)
+    return None
 
 
 def _abstract_real_cpu_stage(
@@ -658,6 +927,7 @@ def _abstract_real_cpu_stage(
             "real CPU abstract fallback did not produce a scalar loss tensor",
             {"loss": _describe(loss)},
         )
+    _check_tensor_finite(loss, "NUM001", "real CPU fallback loss is non-finite")
     evidence.update(
         {
             "backend": "real_cpu_fallback",
@@ -666,17 +936,25 @@ def _abstract_real_cpu_stage(
             "estimated_forward_activation_bytes": 0,
             "torch_export_attempted": False,
             "torch_export_succeeded": False,
+            "data_dependent_shapes": _validate_data_dependencies(batch, manifest, scenario),
+            "scope": "actual CPU execution on configured fixtures; CUDA metadata unverified",
         }
     )
     return evidence
 
 
 def _abstract_fake_stage(
-    manifest: dict[str, Any], scenario: dict[str, Any]
+    manifest: dict[str, Any], scenario: dict[str, Any], device: str = "cpu",
+    contracts_used: list[str] | None = None,
 ) -> dict[str, Any]:
     import torch
 
-    from model_preflight.execution.torch_compat import create_fake_tensor_mode
+    from model_preflight.execution.operator_evidence import operator_evidence
+    from model_preflight.execution.torch_compat import (
+        create_fake_tensor_mode,
+        fake_fixture_batch,
+        fixture_value_guards,
+    )
 
     mode = create_fake_tensor_mode()
     if mode is None:
@@ -685,17 +963,49 @@ def _abstract_fake_stage(
             NotImplementedError("FakeTensorMode is unavailable in this PyTorch version"),
             "",
         )
-    adapter = _load(manifest)
-    context = _context(manifest, scenario, "cpu")
+    context = _context(manifest, scenario, device)
     activation_bytes = 0
     captured_outputs: list[Any] = []
-    with mode:
-        model = _candidate_call("construction", adapter.build_model, context)
-        if not isinstance(model, torch.nn.Module):
-            raise ConfirmedFailure(
-                "CON001", "build_model did not return torch.nn.Module", {}
-            )
-        batch = _build_batch(adapter, manifest, scenario, "cpu")
+    cpu_initialization = manifest.get("execution", {}).get("cpu_model_initialization", False)
+    cpu_fixture = manifest.get("execution", {}).get("cpu_fixture_initialization", False)
+    value_guards = []
+    if cpu_initialization:
+        with torch.device("cpu"):
+            adapter, model, _, _ = _construct(manifest, scenario, optimizer=False)
+    if cpu_fixture:
+        with torch.device("cpu"):
+            if not cpu_initialization:
+                adapter = _load(manifest)
+            real_batch = _build_batch(adapter, manifest, scenario, "cpu")
+            _validate_batch(real_batch, manifest)
+            value_guards = fixture_value_guards(real_batch)
+    contract_context: AbstractContextManager[list[str]] = (
+        abstract_contracts(contracts_used) if device == "cuda" else nullcontext([])
+    )
+    with mode, contract_context as contracts, torch.device(device), ExitStack() as evidence_stack:
+        evidence_stack.enter_context(
+            torch.jit.optimized_execution(False)  # type: ignore[attr-defined]
+        )
+        if cpu_initialization:
+            evidence_stack.enter_context(operator_evidence(
+                (manifest.get("execution", {}).get("operator_evidence")
+                 if device == "cuda" else None),
+                manifest.get("_target_profile", {}), contracts,
+            ))
+            model = _candidate_call("initialization", model._apply,
+                                    lambda tensor: mode.from_tensor(tensor).to(device))
+        else:
+            if not cpu_fixture:
+                adapter = _load(manifest)
+            evidence_stack.enter_context(operator_evidence(
+                (manifest.get("execution", {}).get("operator_evidence")
+                 if device == "cuda" else None),
+                manifest.get("_target_profile", {}), contracts,
+            ))
+            model = _candidate_call("construction", adapter.build_model, context)
+        _validate_model(model)
+        batch = (_candidate_call("fixture", fake_fixture_batch, real_batch, mode, device)
+                 if cpu_fixture else _build_batch(adapter, manifest, scenario, device))
         _validate_batch(batch, manifest)
 
         def hook(_module: Any, _inputs: Any, output: Any) -> None:
@@ -707,9 +1017,32 @@ def _abstract_fake_stage(
             for module in model.modules()
             if module is not model and not any(module.children())
         ]
-        output_handle = model.register_forward_hook(
-            lambda _module, _inputs, output: captured_outputs.append(output)
-        )
+        active_forwards = 0
+
+        def before_forward(_module: Any, _inputs: Any) -> None:
+            nonlocal active_forwards
+            active_forwards += 1
+
+        def after_forward(_module: Any, _inputs: Any, output: Any) -> None:
+            nonlocal active_forwards
+            active_forwards -= 1
+            captured_outputs.append(output)
+
+        input_handle = model.register_forward_pre_hook(before_forward)
+        output_handle = model.register_forward_hook(after_forward)
+        loss = None
+        deferred_operation = None
+        autocast = (device == "cuda" and manifest.get("execution", {}).get("target_autocast", False)
+                    and scenario.get("precision") in {"fp16", "bf16"})
+        if autocast:
+            from unittest.mock import patch
+
+            dtype = torch.float16 if scenario["precision"] == "fp16" else torch.bfloat16
+            # Hardware eligibility is checked against the declared target profile.
+            # Constructing this metadata-only context must not query the CPU host's GPU.
+            with patch.object(torch.cuda, "is_bf16_supported", return_value=True):
+                autocast_context = torch.autocast("cuda", dtype=dtype)
+            evidence_stack.enter_context(autocast_context)
         try:
             loss = _candidate_call(
                 "abstract",
@@ -718,29 +1051,102 @@ def _abstract_fake_stage(
                 batch,
                 context,
             )
+        except CandidateRaised as raised:
+            operation = _dynamic_shape_operation(raised)
+            if (device != "cuda" or active_forwards or not captured_outputs
+                    or operation is None or not any(
+                        contract["operation"] == operation
+                        and contract.get("metadata_path") == "model.forward"
+                        for contract in manifest["execution"].get("data_dependent_shapes", [])
+                    )):
+                raise
+            deferred_operation = operation
         finally:
+            input_handle.remove()
             output_handle.remove()
             for handle in handles:
                 handle.remove()
         if captured_outputs:
             _validate_output_contract(captured_outputs[-1], manifest)
-        if not isinstance(loss, torch.Tensor) or loss.numel() != 1:
+        if deferred_operation is None and (
+            not isinstance(loss, torch.Tensor) or loss.numel() != 1
+        ):
             raise ConfirmedFailure(
                 "LOS001",
                 "FakeTensor execution did not produce a scalar loss tensor",
                 {"loss": _describe(loss)},
             )
-    return {
+    evidence = {
         "backend": "fake_tensor",
+        "logical_device": device,
+        "model_initialization": "real_cpu" if cpu_initialization else "abstract",
+        "fixture_initialization": "real_cpu" if cpu_fixture else "abstract",
+        "precision": {
+            "requested": scenario.get("precision", "fp32"),
+            "autocast_enabled": autocast,
+            "parameter_dtypes": sorted({str(p.dtype) for p in model.parameters()}),
+            "output_dtypes": sorted({str(t.dtype) for output in captured_outputs
+                                     if (t := _output_tensor(output)) is not None}),
+            "target_numerics": "NOT_RUN",
+        },
+        "operator_contracts": sorted(set(contracts)),
+        "scope": "metadata only; numerical values and CUDA kernels untested",
         "batch": _describe(batch),
         "loss": _describe(loss),
         "estimated_forward_activation_bytes": activation_bytes,
         "torch_export_attempted": False,
         "torch_export_succeeded": False,
     }
+    if any(contract.startswith("fixture-values:") for contract in contracts):
+        evidence["fixture_value_guards"] = value_guards
+        evidence["fixture_value_scope"] = (
+            "configured CPU fixture integer values only; alternate values and branches untested"
+        )
+    if deferred_operation is not None:
+        evidence.update({
+            "metadata_path": "model.forward",
+            "scope": "completed model forward metadata; training-step tail requires CPU validation",
+            "requires_cpu_training": deferred_operation,
+            "loss": {"status": "REQUIRES_CPU_TRAINING"},
+            "data_dependent_shapes": _validate_data_dependencies(batch, manifest, scenario),
+        })
+    return evidence
 
 
 def _abstract_stage(
+    manifest: dict[str, Any], scenario: dict[str, Any]
+) -> dict[str, Any]:
+    contracts_used: list[str] = []
+    try:
+        return _abstract_fake_stage(manifest, scenario, "cuda", contracts_used)
+    except NotImplementedError as unsupported:
+        target_raised = CandidateRaised("abstract", unsupported, traceback.format_exc())
+        raise AbstractFallback("meta", target_raised, {
+            "target_branch_status": "UNKNOWN", "target_branch_reason": str(unsupported)[:1000],
+        }) from unsupported
+    except CandidateRaised as target_raised:
+        # Never let a metadata import leak into a numerical CPU fallback.
+        if contracts_used:
+            raise
+        if not (_unsupported_abstract(target_raised)
+                or cuda_environment_unavailable(target_raised.original)):
+            raise
+        target_reason = f"{type(target_raised.original).__name__}: {target_raised.original}"
+        operation = _dynamic_shape_operation(target_raised)
+        if operation is not None and any(
+            contract["operation"] == operation and not contract.get("metadata_path")
+            for contract in manifest["execution"].get("data_dependent_shapes", [])
+        ):
+            raise AbstractFallback("real_cpu", target_raised, {
+                "fallback_operation": operation, "target_branch_status": "UNKNOWN",
+                "target_branch_reason": target_reason[:1000],
+            }) from target_raised
+        raise AbstractFallback("meta", target_raised, {
+            "target_branch_status": "UNKNOWN", "target_branch_reason": target_reason[:1000],
+        }) from target_raised
+
+
+def _abstract_cpu_stage(
     manifest: dict[str, Any], scenario: dict[str, Any]
 ) -> dict[str, Any]:
     try:
@@ -748,23 +1154,36 @@ def _abstract_stage(
     except CandidateRaised as meta_raised:
         if not _unsupported_abstract(meta_raised):
             raise
-        meta_reason = (
-            f"{type(meta_raised.original).__name__}: {meta_raised.original}"
-        )
+        raise AbstractFallback("fake_cpu", meta_raised, {
+            "fallback_reason": (
+                f"meta={type(meta_raised.original).__name__}: {meta_raised.original}"
+            )[:1000],
+        }) from meta_raised
+
+
+def _abstract_fake_cpu_stage(
+    manifest: dict[str, Any], scenario: dict[str, Any]
+) -> dict[str, Any]:
     try:
         return _abstract_fake_stage(manifest, scenario)
     except CandidateRaised as fake_raised:
         allow_fallback = manifest["execution"].get(
             "allow_real_cpu_abstract_fallback", False
         )
+        operation = _dynamic_shape_operation(fake_raised)
+        allow_fallback = allow_fallback or any(
+            contract["operation"] == operation and not contract.get("metadata_path")
+            for contract in manifest["execution"].get("data_dependent_shapes", [])
+        )
         if not allow_fallback or not _unsupported_abstract(fake_raised):
             raise
-        evidence = _abstract_real_cpu_stage(manifest, scenario)
+        evidence: dict[str, Any] = {}
+        if operation is not None:
+            evidence["fallback_operation"] = operation
         evidence["fallback_reason"] = (
-            f"meta={meta_reason}; "
             f"fake={type(fake_raised.original).__name__}: {fake_raised.original}"
         )[:1000]
-        return evidence
+        raise AbstractFallback("real_cpu", fake_raised, evidence) from fake_raised
 
 
 def _failure_diagnostic(
@@ -784,6 +1203,25 @@ def _failure_diagnostic(
     )
 
 
+def _missing_local_hub_path(exception: BaseException) -> bool:
+    if not isinstance(exception, OSError):
+        return False
+    for frame, _ in traceback.walk_tb(exception.__traceback__):
+        module = frame.f_globals.get("__name__")
+        if module != "transformers.utils.hub":
+            continue
+        value = frame.f_locals.get("path_or_repo_id")
+        if type(value) is not str or "\0" in value:
+            continue
+        path = Path(value)
+        try:
+            if path.is_absolute() and not path.exists():
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def _raised_diagnostic(
     stage: str,
     raised: CandidateRaised,
@@ -795,10 +1233,44 @@ def _raised_diagnostic(
     code = "CHK001"
     classification = Classification.CONFIRMED
     severity = Severity.ERROR
-    if isinstance(exception, ModuleNotFoundError):
+    if isinstance(exception, ContractViolation):
+        code = "SHP005"
+    elif cuda_environment_unavailable(exception):
+        code = "GPU004"
+        classification = Classification.INCONCLUSIVE
+        severity = Severity.WARNING
+    elif isinstance(exception, ModuleNotFoundError):
         code = "SRC002"
+    elif isinstance(exception, FileNotFoundError) or _missing_local_hub_path(exception):
+        code = "FIX001"
+        classification = Classification.INCONCLUSIVE
+        severity = Severity.WARNING
+    elif isinstance(exception, MemoryError) or (
+        isinstance(exception, RuntimeError)
+        and "defaultcpuallocator" in lowered
+        and ("allocate memory" in lowered or "out of memory" in lowered)
+    ) or (
+        isinstance(exception, RuntimeError) and "can't start new thread" in lowered
+    ) or (
+        type(exception).__name__ == "PanicException"
+        and "threadpoolbuilderror" in lowered and "resource temporarily unavailable" in lowered
+    ):
+        code = "CHK001"
+        classification = Classification.INCONCLUSIVE
+        severity = Severity.WARNING
     elif isinstance(exception, PermissionError) and "network access is disabled" in lowered:
         code = "NET001"
+    elif raised.area == "fixture" and isinstance(exception, KeyError):
+        code = "FIX001"
+        classification = Classification.INCONCLUSIVE
+        severity = Severity.WARNING
+    elif (raised.area == "fixture" and isinstance(exception, TypeError)
+          and stage != StageName.ABSTRACT_FORWARD.value
+          and "got an unexpected keyword argument" in message):
+        code = "RUN001"
+    elif raised.area == "initialization" and isinstance(exception, NotImplementedError):
+        classification = Classification.INCONCLUSIVE
+        severity = Severity.WARNING
     elif stage == StageName.ABSTRACT_FORWARD.value:
         patterns = [
             (
@@ -836,7 +1308,7 @@ def _raised_diagnostic(
         code = "FIX001"
         classification = Classification.INCONCLUSIVE
         severity = Severity.WARNING
-    elif raised.area in {"training", "backward", "optimizer_step"}:
+    elif raised.area in {"training", "backward", "optimizer_step", "initialization"}:
         if any(term in lowered for term in ("target", "cross_entropy", "binary_cross_entropy")):
             code = "LOS001"
         elif any(term in lowered for term in ("mat1 and mat2", "matmul")):
@@ -847,6 +1319,8 @@ def _raised_diagnostic(
             code = "AUT002"
     elif raised.area == "validation":
         code = "VAL001"
+    elif raised.area == "cpu_algorithm":
+        code = "RUN001"
     return Diagnostic(
         code=code,
         severity=severity,
@@ -866,20 +1340,12 @@ def _run(request: dict[str, Any]) -> WorkerResponse:
     stage = str(request["stage"])
     manifest = dict(request["manifest"])
     scenario = dict(request.get("scenario", {}))
-    seed = manifest["execution"].get("seed")
-    if seed is not None:
-        import torch
+    if stage == "startup":
+        from model_preflight.execution.resource_limits import apply_resource_limits
+        from model_preflight.execution.startup_pipeline import run_startup
 
-        random.seed(seed)
-        torch.manual_seed(seed)
-        try:
-            import numpy as np
-        except ImportError:
-            pass
-        else:
-            np.random.seed(seed)
-    runtime_evidence: dict[str, Any] = {}
-    reduction_allowed = bool(request.get("shape_reduction_allowed", False))
+        apply_resource_limits(**request["_startup_limits"])
+        return run_startup(manifest, scenario)
     handlers: dict[str, Callable[[dict[str, Any], dict[str, Any]], dict[str, Any]]] = {
         StageName.CONSTRUCTION.value: _construct_stage,
         StageName.DATA_CONTRACT.value: _data_stage,
@@ -889,22 +1355,62 @@ def _run(request: dict[str, Any]) -> WorkerResponse:
     }
     if stage not in handlers:
         raise ValueError(f"unknown worker stage: {stage}")
+    backend = request.get("_abstract_backend")
+    if backend is not None:
+        if stage != StageName.ABSTRACT_FORWARD.value:
+            raise ValueError("abstract backend requires the abstract_forward stage")
+        backend_handlers = {
+            "meta": _abstract_cpu_stage,
+            "fake_cpu": _abstract_fake_cpu_stage,
+            "real_cpu": _abstract_real_cpu_stage,
+        }
+        if backend not in backend_handlers:
+            raise ValueError(f"unknown abstract backend: {backend}")
+        if backend == "real_cpu" and not (
+            manifest["execution"].get("allow_real_cpu_abstract_fallback", False)
+            or any(contract["operation"] == request.get("_fallback_operation")
+                   and not contract.get("metadata_path")
+                   for contract in manifest["execution"].get("data_dependent_shapes", []))
+        ):
+            raise ValueError("real CPU abstract fallback is not authorized")
+        handlers[stage] = backend_handlers[backend]
     try:
-        if stage in {StageName.CPU_TRAINING.value, StageName.VALIDATION.value}:
-            handler = (
-                _cpu_training_stage if stage == StageName.CPU_TRAINING.value else _validation_stage
-            )
-            evidence = handler(manifest, scenario, runtime_evidence, reduction_allowed)
-            evidence.update(runtime_evidence)
+        if manifest["candidate"].get("kind", "pytorch") == "cpu":
+            if stage == StageName.ABSTRACT_FORWARD.value:
+                return WorkerResponse(
+                    status=StageStatus.SKIPPED.value,
+                    diagnostics=[],
+                    evidence={"reason": "not applicable to a CPU algorithm"},
+                )
+            evidence = _cpu_algorithm_stage(manifest, scenario, stage)
         else:
             evidence = handlers[stage](manifest, scenario)
-        return WorkerResponse(status=StageStatus.PASS.value, diagnostics=[], evidence=evidence)
+        precision_risks = [c for c in evidence.get("precision", {}).get("cast_checks", [])
+                           if c["status"] == "RISK"]
+        diagnostics = []
+        if precision_risks:
+            diagnostics.append(Diagnostic(
+                code="NUM004", severity=Severity.WARNING, stage=stage,
+                classification=Classification.RISK,
+                message="CPU values overflow or underflow when cast to requested precision",
+                scenario=scenario, evidence={"cast_checks": precision_risks,
+                                             "target_numerics": "NOT_RUN"},
+            ).to_dict())
+        return WorkerResponse(status=StageStatus.PASS.value,
+                              diagnostics=diagnostics, evidence=evidence)
+    except AbstractFallback as fallback:
+        diagnostic = _raised_diagnostic(stage, fallback.raised, scenario)
+        return WorkerResponse(
+            status=StageStatus.INCONCLUSIVE.value,
+            diagnostics=[diagnostic.to_dict()],
+            evidence={**fallback.evidence, "_abstract_fallback": fallback.backend},
+        )
     except ConfirmedFailure as failure:
         diagnostic = _failure_diagnostic(stage, failure, scenario)
         return WorkerResponse(
             status=StageStatus.FAIL.value,
             diagnostics=[diagnostic.to_dict()],
-            evidence=runtime_evidence,
+            evidence={},
         )
     except CandidateRaised as raised:
         diagnostic = _raised_diagnostic(stage, raised, scenario)
@@ -916,7 +1422,7 @@ def _run(request: dict[str, Any]) -> WorkerResponse:
         return WorkerResponse(
             status=status.value,
             diagnostics=[diagnostic.to_dict()],
-            evidence=runtime_evidence,
+            evidence={},
         )
 
 
@@ -950,62 +1456,35 @@ def main() -> None:
         .get("maximum_output_bytes", 1_000_000)
     )
     if os.environ.get("MODEL_PREFLIGHT_DISABLE_NETWORK") == "1":
-        sys.addaudithook(_block_network)
-    try:
-        started = time.monotonic()
-        # Apply limits after exec, before importing PyTorch or candidate code. A
-        # preexec_fn can deadlock when the controller launches workers from threads.
-        if "resource_limits" in request:
-            apply_resource_limits(**request["resource_limits"])
-        cpu_threads = int(request.get("cpu_threads", 1))
-        if cpu_threads > 1:
-            # Fail before native libraries can hang trying to create a thread
-            # under a UID-wide process limit that is already exhausted.
-            probe = Thread()
-            try:
-                probe.start()
-            except RuntimeError as exc:
-                raise OSError(
-                    errno.EAGAIN,
-                    "worker cannot create CPU threads; check maximum_processes and host PID limits",
-                ) from exc
-            probe.join()
-        import torch
+        ipc_root = None
+        if request.get("stage") == "startup":
+            from model_preflight.execution.startup_pipeline import StartupFailure, _isolation
 
-        torch.set_num_threads(cpu_threads)
-        torch.set_num_interop_threads(1)
+            try:
+                _isolation()
+            except StartupFailure:
+                pass  # run_startup reports the failed isolation check.
+            else:
+                # Capture the private root before candidate code can change TMPDIR.
+                ipc_root = Path(tempfile.gettempdir()).resolve()
+        sys.addaudithook(partial(_block_network, ipc_root=ipc_root))
+    try:
         response = _run(request)
-        response.evidence["cpu_threads"] = torch.get_num_threads()
     except BaseException as exc:
-        resource_failure = isinstance(exc, OSError) and exc.errno in {errno.EAGAIN, errno.ENOMEM}
         diagnostic = Diagnostic(
-            code="CHK001" if resource_failure else "CHK003",
-            severity=Severity.WARNING if resource_failure else Severity.ERROR,
+            code="CHK003",
+            severity=Severity.ERROR,
             stage=str(request.get("stage", "worker")),
-            classification=(
-                Classification.INCONCLUSIVE if resource_failure else Classification.CHECKER_ERROR
-            ),
-            message=(
-                f"worker resource limit: {type(exc).__name__}: {exc}" if resource_failure
-                else f"internal worker failure: {type(exc).__name__}: {exc}"
-            ),
+            classification=Classification.CHECKER_ERROR,
+            message=f"internal worker failure: {type(exc).__name__}: {exc}",
             exception_type=type(exc).__name__,
             stack_trace=compact_stacktrace(traceback.format_exc()),
         )
         response = WorkerResponse(
-            status=(
-                StageStatus.INCONCLUSIVE.value
-                if resource_failure else StageStatus.INTERNAL_ERROR.value
-            ),
+            status=StageStatus.INTERNAL_ERROR.value,
             diagnostics=[diagnostic.to_dict()],
-            evidence={"termination_cause": "resource_limit"} if resource_failure else {},
+            evidence={},
         )
-    response.evidence.update({
-        "worker_execution_seconds": time.monotonic() - started,
-        "peak_worker_rss_bytes": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * (
-            1 if sys.platform == "darwin" else 1024
-        ),
-    })
     response = WorkerResponse(
         status=response.status,
         diagnostics=response.diagnostics,

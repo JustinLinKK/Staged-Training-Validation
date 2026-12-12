@@ -1,0 +1,90 @@
+{
+  "schema_version": 1,
+  "ruleset_version": "2026-12-08.2",
+  "sources": {
+    "compute_capability": {
+      "url": "https://developer.nvidia.com/cuda/gpus",
+      "legacy_url": "https://developer.nvidia.com/cuda/gpus/legacy",
+      "verified_on": "2026-12-08"
+    },
+    "transformer_engine": {
+      "url": "https://docs.nvidia.com/deeplearning/transformer-engine/support_matrix.html",
+      "installation_url": "https://docs.nvidia.com/deeplearning/transformer-engine/installation.html",
+      "document_version": "2.21.0",
+      "verified_on": "2026-12-08"
+    },
+    "cuda_binary": {
+      "url": "https://docs.nvidia.com/cuda/blackwell-compatibility-guide/",
+      "document_version": "13.5",
+      "verified_on": "2026-12-08"
+    },
+    "cuda_driver": {
+      "url": "https://docs.nvidia.com/deploy/cuda-compatibility/latest/minor-version-compatibility.html",
+      "release_notes_url": "https://docs.nvidia.com/cuda/archive/12.9.1/cuda-toolkit-release-notes/index.html",
+      "document_updated_on": "2026-11-11",
+      "verified_on": "2026-12-08"
+    }
+  },
+  "gpu_models": {
+    "v100": "7.0", "v100sxm2": "7.0", "v100pcie": "7.0",
+    "t4": "7.5",
+    "a100": "8.0", "a100sxm4": "8.0", "a100pcie": "8.0", "a30": "8.0",
+    "a10": "8.6", "a40": "8.6", "rtxa5000": "8.6", "rtxa6000": "8.6",
+    "rtx3090": "8.6", "rtx3080": "8.6",
+    "l4": "8.9", "l40": "8.9", "l40s": "8.9", "rtx4090": "8.9",
+    "rtx4080": "8.9", "rtx6000ada": "8.9",
+    "h100": "9.0", "h100sxm5": "9.0", "h100pcie": "9.0",
+    "h200": "9.0", "gh200": "9.0",
+    "b200": "10.0", "gb200": "10.0", "b300": "10.3", "gb300": "10.3",
+    "rtx5090": "12.0", "rtx5080": "12.0", "rtx5070": "12.0",
+    "rtx5070ti": "12.0", "rtxpro6000blackwellworkstationedition": "12.0",
+    "rtxpro6000blackwellserveredition": "12.0"
+  },
+  "architectures": {
+    "7.0": "volta",
+    "7.5": "turing",
+    "8.0": "ampere",
+    "8.6": "ampere",
+    "8.9": "ada",
+    "9.0": "hopper",
+    "10.0": "blackwell_datacenter",
+    "10.3": "blackwell_datacenter",
+    "12.0": "blackwell_workstation_consumer"
+  },
+  "transformer_engine": {
+    "verified_versions": ["2.21.0"],
+    "minimum_cuda_runtime": "12.1",
+    "blackwell_minimum_cuda_runtime": "12.8",
+    "minimum_cudnn": "9.12",
+    "features": {
+      "bf16": {"minimum_compute_capability": "8.0"},
+      "fp8_per_tensor": {
+        "minimum_compute_capability": "8.9",
+        "ada_minimum_cublaslt": "12.1.3"
+      },
+      "fp8_block_scaling": {
+        "compute_capability_majors": [9, 10, 12],
+        "minimum_cuda_runtime": "12.9"
+      },
+      "mxfp8": {"compute_capability_majors": [10]},
+      "nvfp4": {
+        "compute_capability_majors": [10, 12],
+        "training_disabled_config_on_major_12": ["rht", "stochastic_rounding"]
+      }
+    }
+  },
+  "cuda_driver": {
+    "minimum_by_runtime_major": {
+      "11": {"linux": "450.80.02", "windows": "452.39"},
+      "12": {"linux": "525.60.13", "windows": "527.41"},
+      "13": {"linux": "580", "windows": "580"}
+    },
+    "scope": "Minor-version family floor only; selected new features and PTX can require a newer driver. Newer driver families retain backward compatibility."
+  },
+  "cuda_binary": {
+    "cubin": "Same compute-capability major, target minor at least the cubin minor.",
+    "ptx": "Target capability at least the PTX target, with separately established driver support for the PTX ISA.",
+    "architecture_specific_suffix_a": "Exact compute capability only; no forward or backward portability.",
+    "failure_requires_complete_selected_kernel_inventory": true
+  }
+}

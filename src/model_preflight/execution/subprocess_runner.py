@@ -4,18 +4,21 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 import time
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
 from model_preflight.core.diagnostics import Diagnostic
 from model_preflight.core.enums import Classification, Severity, StageStatus
 from model_preflight.core.results import StageResult
-from model_preflight.execution.timeout import kill_process_group, terminate_process_group
+from model_preflight.execution.resource_limits import apply_resource_limits
+from model_preflight.execution.timeout import kill_process_group
 from model_preflight.execution.worker_protocol import PROTOCOL_VERSION, WorkerRequest
 from model_preflight.manifest.models import ExecutionConfig
 from model_preflight.reporting.stacktrace import compact_stacktrace
@@ -23,9 +26,7 @@ from model_preflight.reporting.stacktrace import compact_stacktrace
 _SECRET_FRAGMENTS = ("TOKEN", "SECRET", "PASSWORD", "CREDENTIAL", "API_KEY", "AUTH")
 
 
-def _safe_environment(
-    temp_dir: Path, disable_network: bool, cpu_threads: int = 1,
-) -> dict[str, str]:
+def _safe_environment(temp_dir: Path, disable_network: bool) -> dict[str, str]:
     environment = {
         key: value
         for key, value in os.environ.items()
@@ -39,11 +40,11 @@ def _safe_environment(
             "XDG_CACHE_HOME": str(temp_dir / "cache"),
             "HF_HUB_OFFLINE": "1" if disable_network else "0",
             "TRANSFORMERS_OFFLINE": "1" if disable_network else "0",
-            "OMP_NUM_THREADS": str(cpu_threads),
-            "MKL_NUM_THREADS": str(cpu_threads),
-            "OPENBLAS_NUM_THREADS": str(cpu_threads),
-            "NUMEXPR_NUM_THREADS": str(cpu_threads),
-            "VECLIB_MAXIMUM_THREADS": str(cpu_threads),
+            "OMP_NUM_THREADS": "1",
+            "MKL_NUM_THREADS": "1",
+            "OPENBLAS_NUM_THREADS": "1",
+            "LOKY_MAX_CPU_COUNT": "1",
+            "TOKENIZERS_PARALLELISM": "false",
             "MODEL_PREFLIGHT_DISABLE_NETWORK": "1" if disable_network else "0",
             "PYTHONNOUSERSITE": "1",
         }
@@ -72,7 +73,8 @@ def _diagnostic(
         message=message,
         exception_type=exception_type,
         stack_trace=compact_stacktrace(stack_trace or "") or None,
-        reproduction=f"model-preflight check preflight.yaml --only {stage}",
+        reproduction=("model-preflight check preflight.yaml" if stage == "startup" else
+                      f"model-preflight check preflight.yaml --only {stage}"),
     )
 
 
@@ -83,6 +85,56 @@ def _status(value: str) -> StageStatus:
         return StageStatus.INTERNAL_ERROR
 
 
+def _startup_command(
+    request: WorkerRequest, temp_dir: Path, environment: dict[str, str],
+) -> tuple[list[str], Path]:
+    """Preserve logical input paths while giving startup private devices and writes."""
+    bubblewrap = shutil.which("bwrap")
+    if bubblewrap is None or sys.platform != "linux":
+        raise OSError("CPU startup requires Linux bubblewrap device/network isolation")
+    submission = request.manifest["resolved_submission"]
+    paths = submission["paths"]
+    environment.update({
+        "MODEL_PREFLIGHT_CPU_ISOLATED": "1", "PYTHONDONTWRITEBYTECODE": "1",
+        "MODEL_PREFLIGHT_DISABLE_NETWORK": "1", "HF_HUB_OFFLINE": "1",
+        "TRANSFORMERS_OFFLINE": "1",
+        "MODEL_PREFLIGHT_HOST_NAMESPACES": json.dumps({
+            name: os.readlink(f"/proc/self/ns/{name}") for name in ("mnt", "pid", "net", "user")
+        }),
+    })
+    package_root = str(Path(__file__).resolve().parents[2])
+    environment["PYTHONPATH"] = os.pathsep.join(filter(None, (
+        package_root, environment.get("PYTHONPATH", ""),
+    )))
+    command = [bubblewrap, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+               "--unshare-user", "--unshare-net", "--unshare-pid", "--unshare-ipc",
+               "--unshare-uts", "--die-with-parent", "--new-session", "--tmpfs", "/tmp",
+               "--tmpfs", "/run", "--bind", str(temp_dir), str(temp_dir)]
+    workdir = Path(paths["workdir"])
+    command.extend(["--ro-bind", str(workdir), str(workdir)])
+    for name in sorted(("output_dir", "scratch_dir"), key=lambda key: len(Path(paths[key]).parts)):
+        destination = Path(paths[name])
+        if not destination.is_absolute() or str(destination) in {
+            "/", "/dev", "/proc", "/sys", "/usr", "/etc", "/run", "/tmp",
+        }:
+            raise OSError(f"unsafe private writable location: {destination}")
+        private = temp_dir / name
+        private.mkdir()
+        command.extend(["--bind", str(private), str(destination)])
+    # A declared scratch directory may also contain source/helpers. Re-expose
+    # those immutable files after installing its private writable replacement.
+    inputs = [Path(item["path"]) for item in submission["code_files"]]
+    inputs += [Path(item["path"]) for item in submission["resources"]
+               if Path(item["path"]).exists()]
+    for path in sorted(set(inputs), key=lambda item: (len(item.parts), str(item))):
+        if path == Path("/") or any(part in {"dev", "proc", "sys"} for part in path.parts[:2]):
+            raise OSError(f"device/system trees cannot be startup resources: {path}")
+        command.extend(["--ro-bind", str(path), str(path)])
+    command.extend(["--chdir", str(workdir), submission["worker"]["python_executable"],
+                    "-m", "model_preflight.execution.worker_main"])
+    return command, workdir
+
+
 class SubprocessRunner:
     """Run one worker request in one disposable process."""
 
@@ -91,45 +143,142 @@ class SubprocessRunner:
 
     def run(self, request: WorkerRequest, timeout_seconds: float) -> StageResult:
         started = time.monotonic()
+        backend: str | None = None
+        operation: str | None = None
+        attempts: list[dict[str, Any]] = []
+        evidence: dict[str, Any] = {}
+        remaining = timeout_seconds
+        while True:
+            result = self._run_once(request, remaining, backend, operation)
+            next_backend = result.evidence.pop("_abstract_fallback", None)
+            if next_backend is None:
+                break
+            allowed = {None: {"meta", "real_cpu"}, "meta": {"fake_cpu"},
+                       "fake_cpu": {"real_cpu"}}
+            operation = result.evidence.get("fallback_operation")
+            execution = request.manifest.get("execution", {})
+            authorized = next_backend != "real_cpu" or (
+                execution.get("allow_real_cpu_abstract_fallback", False)
+                or any(contract["operation"] == operation and not contract.get("metadata_path")
+                       for contract in execution.get("data_dependent_shapes", []))
+            )
+            if (request.stage != "abstract_forward"
+                    or result.status is not StageStatus.INCONCLUSIVE
+                    or not isinstance(next_backend, str)
+                    or next_backend not in allowed.get(backend, set()) or not authorized):
+                result.status = StageStatus.INTERNAL_ERROR
+                result.diagnostics.append(_diagnostic(
+                    stage=request.stage, code="CHK003",
+                    message="worker requested an invalid abstract fallback",
+                    classification=Classification.CHECKER_ERROR,
+                ))
+                break
+            attempts.append({"backend": backend or "fake_cuda", **result.to_dict()})
+            if evidence.get("fallback_reason") and result.evidence.get("fallback_reason"):
+                result.evidence["fallback_reason"] = (
+                    f"{evidence['fallback_reason']}; {result.evidence['fallback_reason']}"
+                )[:1000]
+            evidence.update(result.evidence)
+            backend = next_backend
+            remaining = timeout_seconds - (time.monotonic() - started)
+            if remaining <= 0:
+                result = StageResult(
+                    name=request.stage, status=StageStatus.INCONCLUSIVE,
+                    diagnostics=[_diagnostic(
+                        stage=request.stage, code="CHK002",
+                        message=f"worker exceeded the {timeout_seconds:g}s wall-time limit",
+                        classification=Classification.INCONCLUSIVE,
+                        exception_type="TimeoutExpired",
+                    )], evidence={"termination_cause": "wall_timeout"},
+                )
+                break
+        if attempts:
+            result.evidence = {**evidence, **result.evidence,
+                               "abstract_fallback_attempts": attempts,
+                               "fallback_isolation": "fresh_process"}
+        result.duration_seconds = time.monotonic() - started
+        return result
+
+    def _run_once(
+        self, request: WorkerRequest, timeout_seconds: float,
+        backend: str | None = None, operation: str | None = None,
+    ) -> StageResult:
+        started = time.monotonic()
         with tempfile.TemporaryDirectory(prefix="model-preflight-") as temp_name:
             temp_dir = Path(temp_name)
             (temp_dir / "cache").mkdir()
             command = [sys.executable, "-m", "model_preflight.execution.worker_main"]
+            environment = _safe_environment(temp_dir, self.execution.disable_network)
+            progress_path = temp_dir / "progress.json"
+            fixture_root = request.manifest.get("task", {}).get("fixture_root")
+            if fixture_root is not None:
+                environment["MLEVOLVE_INPUT_DIR"] = str(fixture_root)
+            worker_cwd = temp_dir
+            if request.stage == "startup":
+                try:
+                    command, worker_cwd = _startup_command(request, temp_dir, environment)
+                except (KeyError, OSError, ValueError) as exc:
+                    return StageResult(
+                        name=request.stage, status=StageStatus.INTERNAL_ERROR,
+                        diagnostics=[_diagnostic(
+                            stage=request.stage, code="INFRA001", message=str(exc),
+                            classification=Classification.CHECKER_ERROR,
+                        )], evidence={"category": "infra", "isolation": "unavailable"},
+                    )
 
-            environment = _safe_environment(
-                temp_dir, self.execution.disable_network, self.execution.cpu_threads,
-            )
-            if self.execution.seed is not None:
-                environment["PYTHONHASHSEED"] = str(self.execution.seed)
+            def set_limits() -> None:
+                apply_resource_limits(
+                    timeout_seconds=timeout_seconds,
+                    memory_mb=self.execution.maximum_cpu_memory_mb,
+                    maximum_processes=self.execution.maximum_processes,
+                    maximum_output_bytes=self.execution.maximum_output_bytes,
+                )
+
+            payload_data = request.to_dict()
+            if request.stage == "startup":
+                payload_data["scenario"] = {**payload_data["scenario"],
+                                            "_progress_path": str(progress_path)}
+                payload_data["_startup_limits"] = {
+                    "timeout_seconds": timeout_seconds,
+                    "memory_mb": self.execution.maximum_cpu_memory_mb,
+                    "maximum_processes": self.execution.maximum_processes,
+                    "maximum_output_bytes": self.execution.maximum_output_bytes,
+                }
+            if backend is not None:
+                payload_data["_abstract_backend"] = backend
+                payload_data["_fallback_operation"] = operation
+            payload = json.dumps(payload_data, sort_keys=True)
+            parent_progress = os.environ.get("MODEL_PREFLIGHT_PROGRESS_PATH")
+            if parent_progress and request.stage == "startup":
+                checkpoint = Path(parent_progress)
+                saved = json.loads(checkpoint.read_text(encoding="utf-8"))
+                saved["coverage"]["worker_progress_path"] = str(progress_path)
+                temporary = checkpoint.with_name(checkpoint.name + ".tmp")
+                temporary.write_text(json.dumps(saved), encoding="utf-8")
+                temporary.replace(checkpoint)
             process = subprocess.Popen(
                 command,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
-                cwd=temp_dir,
+                cwd=worker_cwd,
                 env=environment,
                 start_new_session=True,
+                preexec_fn=None if request.stage == "startup" else set_limits,
             )
-            payload = json.dumps({
-                **request.to_dict(),
-                "resource_limits": {
-                    "timeout_seconds": timeout_seconds * self.execution.cpu_threads,
-                    "memory_mb": self.execution.maximum_cpu_memory_mb,
-                    "maximum_processes": self.execution.maximum_processes,
-                    "maximum_output_bytes": self.execution.maximum_output_bytes,
-                },
-                "cpu_threads": self.execution.cpu_threads,
-            }, sort_keys=True)
             try:
-                stdout, stderr = process.communicate(payload, timeout=timeout_seconds)
-            except subprocess.TimeoutExpired:
-                terminate_process_group(process.pid)
-                try:
-                    stdout, stderr = process.communicate(timeout=1)
-                except subprocess.TimeoutExpired:
-                    kill_process_group(process.pid)
-                    stdout, stderr = process.communicate()
+                remaining = timeout_seconds - (time.monotonic() - started)
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(command, timeout_seconds)
+                stdout, stderr = process.communicate(payload, timeout=remaining)
+            except (subprocess.TimeoutExpired, TimeoutError):
+                kill_process_group(process.pid)
+                stdout, stderr = process.communicate()
+                partial: dict[str, Any] = {}
+                if progress_path.is_file():
+                    with suppress(OSError, ValueError):
+                        partial = json.loads(progress_path.read_text(encoding="utf-8"))
                 diagnostic = _diagnostic(
                     stage=request.stage,
                     code="CHK002",
@@ -143,8 +292,13 @@ class SubprocessRunner:
                     status=StageStatus.INCONCLUSIVE,
                     duration_seconds=time.monotonic() - started,
                     diagnostics=[diagnostic],
-                    evidence={"termination_cause": "wall_timeout"},
+                    evidence={**partial, "pipeline_complete": False,
+                              "termination_cause": "wall_timeout"},
                 )
+            except BaseException:
+                kill_process_group(process.pid)
+                process.communicate()
+                raise
 
             duration = time.monotonic() - started
             if process.returncode != 0:
@@ -179,6 +333,8 @@ class SubprocessRunner:
                     duration_seconds=duration,
                     diagnostics=[diagnostic],
                     evidence={
+                        **({"category": "infra"} if request.stage == "startup"
+                           and not resource_signal else {}),
                         "termination_cause": (
                             "resource_limit" if resource_signal else "worker_crash"
                         ),

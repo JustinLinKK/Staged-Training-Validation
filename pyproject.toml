@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "model-preflight"
 dynamic = ["version"]
-description = "CPU-first preflight checks for agent-generated PyTorch training candidates"
+description = "Bounded CPU startup validation and speculative admission for generated training jobs"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
@@ -26,10 +26,10 @@ dependencies = [
 ]
 
 [project.urls]
-Repository = "https://github.com/JustinLinKK/nn-model-preflight-checker"
-Documentation = "https://github.com/JustinLinKK/nn-model-preflight-checker/blob/main/docs/README.md"
-Issues = "https://github.com/JustinLinKK/nn-model-preflight-checker/issues"
-Changelog = "https://github.com/JustinLinKK/nn-model-preflight-checker/blob/main/CHANGELOG.md"
+Repository = "https://github.com/JustinLinKK/Staged-Training-Validation"
+Documentation = "https://github.com/JustinLinKK/Staged-Training-Validation/blob/main/docs/README.md"
+Issues = "https://github.com/JustinLinKK/Staged-Training-Validation/issues"
+Changelog = "https://github.com/JustinLinKK/Staged-Training-Validation/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 dev = [
@@ -41,6 +41,8 @@ dev = [
   "types-jsonschema>=4.23",
   "types-PyYAML>=6.0",
   "numpy>=1.26",
+  "pandas>=2.0",
+  "scikit-learn>=1.3",
   "pillow>=10.0",
   "torchvision>=0.17",
 ]

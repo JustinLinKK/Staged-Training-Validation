@@ -14,14 +14,15 @@ from model_preflight.engine.registry import STAGE_ORDER
 from model_preflight.reporting.json_report import render_json, write_json
 from model_preflight.reporting.junit_report import write_junit
 from model_preflight.reporting.text_report import render_text
-from model_preflight.speculative import submit
 from model_preflight.version import __version__
 
 EXIT_CODES = {
     OverallStatus.PASS: 0,
+    OverallStatus.PASS_WITH_RISK: 0,
+    OverallStatus.PASS_INCONCLUSIVE: 0,
+    OverallStatus.BLOCK_INCONCLUSIVE: 20,
     OverallStatus.FAIL: 10,
     OverallStatus.INCONCLUSIVE: 20,
-    OverallStatus.INTERNAL_ERROR: 40,
 }
 
 
@@ -40,7 +41,7 @@ def _parser() -> argparse.ArgumentParser:
         "--format",
         choices=("text", "json", "events"),
         default="text",
-        help="stdout format; events streams provisional admission then the final result as JSONL",
+        help="stdout report format",
     )
     command.add_argument(
         "--only",
@@ -53,26 +54,37 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = _parser()
-    arguments = parser.parse_args(argv)
-    if arguments.format == "events" and arguments.only:
-        parser.error("--format events requires the complete workflow; --only is not supported")
+    arguments = _parser().parse_args(argv)
     try:
         if arguments.format == "events":
-            submission = submit(arguments.manifest)
-            print(json.dumps(submission.initial.to_dict()), flush=True)
-            final = submission.completion.result()
-            if not submission.initial.terminal:
-                print(json.dumps(final.to_dict()), flush=True)
-            if final.report is None:
-                return EXIT_CODES[OverallStatus(final.status)]
-            report = final.report
-        else:
-            report = check(
-                arguments.manifest,
-                only=set(arguments.only) if arguments.only else None,
-                use_cache=False if arguments.no_cache else None,
-            )
+            if arguments.only:
+                raise ManifestError("--format events requires a full submission contract")
+            from model_preflight.speculative import submit
+
+            handle = submit(arguments.manifest)
+            try:
+                print(json.dumps(handle.initial.to_dict()), flush=True)
+                update = handle.completion.result()
+                if not handle.initial.terminal:
+                    print(json.dumps(update.to_dict()), flush=True)
+            except BaseException:
+                handle.cancel("event_consumer_closed")
+                raise
+            if update.report is not None:
+                if arguments.report:
+                    write_json(update.report, arguments.report)
+                if arguments.junit:
+                    write_junit(update.report, arguments.junit)
+            elif arguments.report or arguments.junit:
+                raise RuntimeError(
+                    "terminal event has no report; requested --report/--junit could not be written"
+                )
+            return EXIT_CODES[OverallStatus(update.status)]
+        report = check(
+            arguments.manifest,
+            only=set(arguments.only) if arguments.only else None,
+            use_cache=False if arguments.no_cache else None,
+        )
     except ManifestError as exc:
         print(f"model-preflight: invalid manifest: {exc}", file=sys.stderr)
         return 30
@@ -86,8 +98,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         write_json(report, arguments.report)
     if arguments.junit:
         write_junit(report, arguments.junit)
-    if arguments.format != "events":
-        print(render_json(report) if arguments.format == "json" else render_text(report), end="")
+    print(render_json(report) if arguments.format == "json" else render_text(report), end="")
     return EXIT_CODES[report.overall_status]
 
 

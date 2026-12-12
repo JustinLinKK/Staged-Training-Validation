@@ -25,14 +25,20 @@ OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m pytest
 python -m build
 ```
 
-The existing `environment.yml` is an optional Conda alternative. Optional native Mamba and
+Install bubblewrap and enable the required user namespaces for real startup controls.
+Do not disable isolation to make a test pass. The existing `environment.yml` is an optional Conda alternative. Optional native Mamba and
 compatibility-image tests report explicit skips when their dependencies are absent.
+
+Private-archive regression controls are skipped by default, even when local archives exist.
+Set `MODEL_PREFLIGHT_LOCAL_ARCHIVE_TESTS=1` only for an explicitly selected archive audit;
+missing private fixtures still produce explicit skips. Synthetic regression controls remain enabled.
+This keeps routine package validation independent of local experiment paths and datasets.
 
 ## Installed-package verification
 
 The version is defined once in `src/model_preflight/version.py`; setuptools reads that value
-for both wheel and source archive metadata. `CITATION.cff` and the changelog identify the
-research release. Manifest, report, and worker protocol versions remain independent.
+for both wheel and source archive metadata. `CITATION.cff` retains the historical research citation; the changelog identifies
+the current workflow release. Manifest, report, and worker protocol versions remain independent.
 
 Before publishing a Git release, install the wheel in a separate environment and run outside
 the repository so an editable checkout cannot conceal missing packaged resources:
@@ -40,7 +46,7 @@ the repository so an editable checkout cannot conceal missing packaged resources
 ```bash
 python -m venv /tmp/model-preflight-wheel-test
 /tmp/model-preflight-wheel-test/bin/python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
-/tmp/model-preflight-wheel-test/bin/python -m pip install dist/model_preflight-0.2.1-py3-none-any.whl
+/tmp/model-preflight-wheel-test/bin/python -m pip install dist/model_preflight-0.3.0-py3-none-any.whl
 cd /tmp
 /tmp/model-preflight-wheel-test/bin/model-preflight --version
 ```
