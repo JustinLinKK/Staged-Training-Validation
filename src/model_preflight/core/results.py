@@ -55,6 +55,7 @@ class PreflightReport:
     environment: dict[str, Any] = field(default_factory=dict)
     resource_estimate: dict[str, Any] | None = None
     report_schema_version: int = 1
+    coverage: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         value: dict[str, Any] = {
@@ -69,6 +70,7 @@ class PreflightReport:
             "stages": [stage.to_dict() for stage in self.stages],
             "diagnostics": [item.to_dict() for item in self.diagnostics],
             "environment": self.environment,
+            "coverage": self.coverage,
         }
         if self.resource_estimate is not None:
             value["resource_estimate"] = self.resource_estimate
@@ -95,4 +97,5 @@ class PreflightReport:
                 else None
             ),
             report_schema_version=int(value.get("report_schema_version", 1)),
+            coverage=dict(value.get("coverage", {})),
         )

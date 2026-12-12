@@ -16,6 +16,34 @@ def estimate_resources(
     construction: dict[str, Any],
     maximum_activation_bytes: int,
 ) -> tuple[StageResult, dict[str, Any]]:
+    if construction.get("uninitialized_parameter_tensors"):
+        evidence = {
+            "uninitialized_parameter_tensors": construction["uninitialized_parameter_tensors"],
+            "estimate_available": False,
+            "uncertainty_sources": ["uninitialized lazy model parameters"],
+            "is_gpu_oom_guarantee": False,
+        }
+        return (
+            StageResult(
+                name=StageName.MEMORY.value,
+                status=StageStatus.INCONCLUSIVE,
+                diagnostics=[
+                    Diagnostic(
+                        code="MEM001",
+                        severity=Severity.WARNING,
+                        stage=StageName.MEMORY.value,
+                        classification=Classification.INCONCLUSIVE,
+                        message=(
+                            "memory estimate unavailable while model parameters are uninitialized"
+                        ),
+                        evidence=evidence,
+                        reproduction="model-preflight check preflight.yaml --only memory",
+                    )
+                ],
+                evidence=evidence,
+            ),
+            evidence,
+        )
     parameter_bytes = int(construction.get("parameter_bytes", 0))
     gradient_bytes = int(construction.get("trainable_parameter_bytes", parameter_bytes))
     optimizer_name = str(construction.get("optimizer_type", "")).lower()

@@ -22,7 +22,7 @@
     "candidate_id": {"type": "string"},
     "candidate_hash": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
     "checker_version": {"type": "string"},
-    "overall_status": {"enum": ["PASS", "FAIL", "INCONCLUSIVE", "INTERNAL_ERROR"]},
+    "overall_status": {"enum": ["PASS", "PASS_WITH_RISK", "FAIL", "PASS_INCONCLUSIVE", "BLOCK_INCONCLUSIVE", "INCONCLUSIVE"]},
     "gpu_submission_recommended": {"type": "boolean"},
     "gpu_check_required": {"type": "boolean"},
     "normalized_manifest": {"type": "object"},
@@ -35,6 +35,7 @@
       "items": {"$ref": "#/$defs/diagnostic"}
     },
     "environment": {"type": "object"},
+    "coverage": {"type": "object"},
     "resource_estimate": {"type": "object"}
   },
   "$defs": {
@@ -43,7 +44,7 @@
       "additionalProperties": false,
       "required": ["code", "severity", "stage", "classification", "message"],
       "properties": {
-        "code": {"type": "string", "pattern": "^[A-Z]{3}[0-9]{3}$"},
+        "code": {"type": "string", "pattern": "^[A-Z]{3,}(_[A-Z]+)*[0-9]{3}$"},
         "severity": {"enum": ["info", "warning", "error"]},
         "stage": {"type": "string"},
         "classification": {

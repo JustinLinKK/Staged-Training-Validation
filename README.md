@@ -1,192 +1,129 @@
-# Model Preflight
+# Staged Training Validation
 
-Model Preflight decides whether an agent-generated PyTorch training candidate is worth a
-GPU job. It performs conservative source checks in the controller, then imports and executes
-candidate code only in fresh, resource-bounded worker processes.
+Validate a generated training job's launch contract and bounded CPU startup before GPU execution.
+The checker follows the declared real data preparation, model, loss and optimizer, or the real
+fit/predict path for CPU algorithms. It does not initialize or execute a GPU.
 
-A `PASS` means the configured CPU checks passed. It does **not** prove CUDA correctness,
-mixed-precision stability, GPU memory feasibility, custom-kernel behavior, MPS, streams,
-NCCL, DDP, or concurrent execution. Keep a short target-GPU canary at the start of the real
-training job.
+The current workflow enables reduced workloads and speculative static admission by default.
+`submit()` shares **four concurrent checks** in one host process. Each request has a **300-second
+total budget**, including waiting for a slot. A provisional result permits queuing while the same
+check continues in the background.
+
+[Agent integration](docs/agent-integration.md) · [Manifest and submission contract](docs/manifest.md) ·
+[Diagnostics](docs/diagnostics.md) · [Development](docs/development.md)
+
+## Install
+
+Use Python 3.10+ on Linux or WSL2, the intended candidate environment and working bubblewrap
+user namespaces. Install the candidate's dependencies and make its declared assets available.
+The public PyPI package named `model-preflight` is unrelated; install this repository:
+
+```bash
+git clone https://github.com/JustinLinKK/Staged-Training-Validation.git
+cd Staged-Training-Validation
+python -m pip install -e .
+```
+
+Pin a commit in production. The Python import and executable names remain `model_preflight`
+and `model-preflight`. No package download or dataset substitution occurs during candidate startup.
 
 ## Quickstart
 
-Create and activate the dedicated environment:
+Generate a contract for the included synthetic CPU demonstration in the current environment:
 
 ```bash
-conda env create -f environment.yml
-conda activate model-preflight
+python -m pip install numpy  # dependency of this demonstration
+python examples/shared_startup/prepare.py --output /tmp/preflight-demo/manifest.json
+model-preflight check /tmp/preflight-demo/manifest.json --report /tmp/preflight-demo/report.json
 ```
 
-For the environment already created in this checkout, install/update the editable package:
-
-```bash
-conda activate model-preflight
-python -m pip install -e '.[dev]'
-```
-
-Run the included example:
-
-```bash
-model-preflight check examples/image_classification/preflight.yaml \
-  --report report.json \
-  --junit report.xml
-```
-
-Run an individual stage while repairing a candidate:
-
-```bash
-model-preflight check preflight.yaml --only abstract_forward --report report.json
-```
-
-The Python API returns the same report model:
+This demonstration verifies setup and interfaces, not corpus accuracy, real model quality or CUDA.
+For production, provide the complete [shared submission contract](docs/manifest.md) with real
+resources and the same callable hooks used by training.
 
 ```python
-from model_preflight import check
+from model_preflight import submit
 
-report = check("preflight.yaml")
-print(report.overall_status, report.gpu_submission_recommended)
+handle = submit("preflight.yaml")
+print(handle.initial.status, handle.initial.admission_allowed)
+# Continue agent work and GPU queuing when admission_allowed is true.
+update = handle.poll()  # nonblocking; inspect update.terminal
+# When the corresponding GPU job finishes, fails or is discarded:
+handle.cancel("gpu_job_finished")
 ```
 
-## Checks
+Use `PreflightService(max_workers=4)` when explicitly owning a service's lifecycle, and call
+`service.close()` on shutdown. Share a service across nodes; separate Python processes need
+an external coordinator for a global limit. The service reserves each manifest's memory limit
+plus 1 GiB supervisor overhead, checks host availability and applies a 60 GiB aggregate ceiling.
+GPU scheduling concurrency is independent.
 
-The default pipeline runs:
+A synchronous audit uses `from model_preflight import check; report = check("preflight.yaml")`.
+CLI event streaming uses `model-preflight check preflight.yaml --format events`. Neither path
+requires a training adapter to imitate a different model or algorithm.
 
-1. `static_source`: syntax, entry-module presence, device hard-coding, hard-coded batch
-   dimensions, CUDA-only packages/branches, streams, distributed APIs, and custom extensions.
-2. `hardware`: requested precision against a versioned target profile.
-3. `construction`: adapter import, `nn.Module` construction, trainable parameters, optimizer
-   type, parameter ownership, and non-empty groups.
-4. `data_contract`: a representative batch from the adapter's real fixture/data hook, with
-   optional input-rank and target-dtype contracts.
-5. `abstract_forward`: every configured batch size, normal/boundary shape, and precision using
-   `torch.export` when available plus a meta-tensor execution fallback. Export failure alone is
-   never a candidate failure.
-6. `cpu_training`: real scalar finite loss, backward, required/available gradients, finite
-   gradients, optimizer step, optional second stateful step, normal batch, and partial final
-   batch where applicable.
-7. `validation`: `eval()` plus `no_grad()` through the configured validation data and step.
-8. `memory`: exact parameter/gradient bytes plus explicitly labeled optimizer, saved-activation,
-   and safety-margin estimates.
+## Outcomes
 
-Every stage records scenario evidence. All runtime stages use a fresh worker, so candidate
-imports and global state never enter the long-lived controller.
+| Status | Admission | Interpretation |
+| --- | --- | --- |
+| `PASS` | Allowed | All applicable bounded CPU startup checks completed. |
+| `PASS_WITH_RISK` | Allowed | CPU obligations completed; explicit remaining risks require GPU execution. |
+| `PASS_INCONCLUSIVE` | Provisional | Launch prerequisites passed; required CPU evidence is still incomplete. |
+| `BLOCK_INCONCLUSIVE` | Blocked | A valid launch contract or trustworthy prerequisite evidence is unavailable. |
+| `FAIL` | Rejected | An established candidate defect or target incompatibility. |
 
-## Outcomes and exit codes
+`PASS_INCONCLUSIVE` is never a startup certificate or a validated success. Stage-level
+`INCONCLUSIVE`, source `UNKNOWN`, raw diagnostics and the cause of missing coverage remain
+visible. A missing helper or dataset path blocks launch without implying an algorithm bug.
+Unsupported CPU sampling after valid prerequisites can retain provisional admission. Confirmed
+candidate or hardware failures take precedence over uncertainty elsewhere.
 
-| Outcome | Exit | Meaning |
-|---|---:|---|
-| `PASS` | 0 | Every selected required CPU check passed. |
-| `FAIL` | 10 | A candidate defect was reproduced. |
-| `INCONCLUSIVE` | 20 | A property could not be checked, such as a timeout or missing meta kernel. |
-| invalid manifest/profile | 30 | Input contract failed before candidate execution. |
-| `INTERNAL_ERROR` | 40 | The checker/worker protocol failed; this is never a candidate defect. |
+A pending speculative event has `terminal=false`. The initial event may already be terminal
+if checking finishes quickly. A completed unresolved event may also say `PASS_INCONCLUSIVE`,
+with `terminal=true`; use both fields. Event schema 2 replaces the old
+`STATIC_PASS` / `FULL_PASS` lifecycle. Existing report and stage evidence remain separately scoped.
 
-Policy modes change only the scheduling recommendation:
+CLI exit codes are 0 for admitted statuses (including provisional), 10 for `FAIL`, 20 for
+`BLOCK_INCONCLUSIVE` or legacy inconclusive reports, 30 for an invalid outer manifest/profile,
+and 40 for an unreported CLI controller error. Consumers must inspect the report, not exit 0 alone.
 
-- `audit` never recommends blocking a submission.
-- `balanced` blocks confirmed failures and allows inconclusive results with
-  `GPU_CHECK_REQUIRED`.
-- `strict` recommends submission only for `PASS`.
+## What runs
 
-## Candidate adapter
+1. Validate code/helper hashes, dependencies, resource paths, worker identity, execution paths
+   and the shared submission contract without importing candidate code.
+2. Analyze declared source and check the intended target's hardware/software requirements.
+   A CPU check does not query its local GPU to guess the target. Established Ada/Blackwell,
+   CUDA/runtime/backend or precision incompatibilities reject the candidate.
+3. Publish the static snapshot and provisional admission decision when prerequisites permit.
+4. In an isolated CPU worker, execute bounded real preparation, collation and model construction,
+   then one neural forward/loss/backward/update or a small CPU fit/predict, followed by tiny validation.
+5. Preserve completed evidence, diagnostics, original/tested settings and the final admission state.
 
-The manifest names an explicit `module:attribute`; Model Preflight does not guess training entry
-points. The object must implement:
+Supported workload reductions are enabled by default. Set `execution.reduced_workload: false`
+to disable optional reductions; startup remains bounded and does not become full training.
+Declare algorithm-specific minimum samples and coupled model overrides in the contract instead
+of replacing the model or inventing inputs. The legacy full-workflow flag does not launch extra
+training, cross-validation, full-data refits or prediction export during default admission.
 
-```python
-class CandidateAdapter:
-    def build_model(self, context): ...
-    def build_optimizer(self, model, context): ...
-    def build_train_batch(self, scenario, device): ...
-    def build_validation_batch(self, scenario, device): ...
-    def training_step(self, model, batch, context): ...  # scalar loss tensor
-    def validation_step(self, model, batch, context): ...
-```
+Runtime code sees CPU-only devices, private writable paths, read-only declared inputs and no
+network. `torch.cuda.is_available()` resolves to false in CPU startup. Custom CUDA operators need
+declared CPU references; successful CPU references do not certify the CUDA implementation.
+FP32 startup does not establish target precision numerics, convergence or full-data feasibility.
 
-The batch builders must use the real transform/tokenizer/dataset/collate path wherever one
-exists. They receive `"cpu"` for real checks and `"meta"` for abstract checks. An optional
-`required_gradient_names(model)` method can identify parameters that must receive a gradient.
-See [docs/adapter-api.md](docs/adapter-api.md).
+The checker retains component diagnostics through `--only`, including source, hardware, abstract
+forward, construction and legacy adapter checks. These do not grant whole-job admission.
+The [adapter API](docs/adapter-api.md) is retained for component users; new agent integrations
+should use the shared contract and [current integration guide](docs/agent-integration.md).
 
-## Manifest
+## Framework responsibilities
 
-```yaml
-schema_version: 1
-candidate:
-  id: candidate_0182
-  root: ./candidate
-  adapter: preflight_adapter:CandidateAdapter
-task:
-  name: image_classification
-  fixture_root: ./fixtures
-  num_classes: 2
-  target_dtype: int64
-  input_rank: 3
-  output_class_dimension: -1
-scenarios:
-  train_batch_sizes: [8, 16, 32, 64, 128]
-  test_last_batch: true
-  last_batch_size: 1
-  run_validation: true
-  input_shapes:
-    normal: [3, 96, 96]
-  boundary_shapes:
-    wide: [3, 96, 128]
-  precision: [fp32, fp16]
-target:
-  profile: nvidia/v100_32gb
-execution:
-  abstract_timeout_seconds: 30
-  cpu_timeout_seconds: 90
-  maximum_cpu_memory_mb: 8192
-  maximum_processes: 32
-  maximum_output_bytes: 1000000
-  disable_network: true
-  allow_real_cpu_abstract_fallback: false
-  cache: false
-policy:
-  mode: balanced
-```
+Revalidate identities and target compatibility at dispatch. Revoke queued admission after a late
+`FAIL` or `BLOCK_INCONCLUSIVE`, record whether cancellation succeeded, and preserve the actual
+GPU result if the job already started. Any terminal execution outcome or superseded revision
+must cancel its unfinished CPU check. Do not restart the five-minute clock on queue waits.
 
-Relative paths resolve against the manifest directory. Unknown versions and fields are rejected
-before execution. See [docs/manifest.md](docs/manifest.md) and the packaged JSON Schema.
-
-## Isolation
-
-Local workers receive a clean temporary home, no visible CUDA device, a redacted environment,
-offline library flags, a Python network audit hook, process-group cleanup, and POSIX wall-time,
-CPU, address-space, process-count, core-dump, and file-size limits. Candidate stdout/stderr are
-captured away from the protocol.
-
-OS subprocess limits are defense in depth, not a complete sandbox against hostile native code.
-For untrusted generated code, use the CPU container with a read-only candidate mount, read-only
-root filesystem, no capabilities, a PID limit, and no network:
-
-```bash
-docker build -f docker/Dockerfile.cpu -t model-preflight:cpu .
-docker run --rm --network none --read-only --cap-drop ALL --pids-limit 32 \
-  --tmpfs /tmp:rw,noexec,nosuid,size=1g \
-  -v "$PWD/examples/image_classification:/work:ro" \
-  -v "$PWD/reports:/reports:rw" \
-  model-preflight:cpu check /work/preflight.yaml --report /reports/report.json
-```
-
-## Development
-
-```bash
-conda activate model-preflight
-ruff check .
-mypy src/model_preflight
-python -m pytest
-python -m build
-```
-
-The test suite includes schema/unit tests, subprocess timeout/crash isolation tests, CLI tests,
-and a mutation corpus with pre-recorded expected outcomes. Historical-corpus metrics must be
-measured with real MLEvolve artifacts using `scripts/evaluate_bug_corpus.py`; no historical
-artifacts are bundled or invented here.
-
-Architecture, schemas, diagnostics, profiles, and integration guidance live under
-[docs/](docs/architecture.md). The honest phase-by-phase release-gate status is recorded in
-[docs/implementation-status.md](docs/implementation-status.md).
+Count provisional inconclusive admissions separately from validated passes. Classify checker,
+reconstruction/harness, candidate and dataset failures separately; exclude datasets only with
+evidence. Historical experiment totals and v0.2 paper artifacts describe their recorded versions,
+not this implementation. See [the integration guide](docs/agent-integration.md) for migration,
+reporting, MLEAgent hooks and regression controls.

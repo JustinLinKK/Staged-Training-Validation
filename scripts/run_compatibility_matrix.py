@@ -11,6 +11,8 @@ from pathlib import Path
 from typing import Any
 
 from model_preflight import check
+from model_preflight.cli import EXIT_CODES
+from model_preflight.core.enums import OverallStatus
 
 
 def main() -> int:
@@ -39,7 +41,8 @@ def main() -> int:
     if args.report:
         args.report.write_text(payload, encoding="utf-8")
     print(payload, end="")
-    return 1 if any(item["status"] in {"FAIL", "INTERNAL_ERROR"} for item in results) else 0
+    exit_codes = [EXIT_CODES[OverallStatus(item["status"])] for item in results]
+    return 10 if 10 in exit_codes else max(exit_codes, default=0)
 
 
 if __name__ == "__main__":

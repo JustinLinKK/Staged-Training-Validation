@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 
-def load_adapter(root: Path, entry_point: str) -> Any:
+def load_adapter(root: Path, entry_point: str, kind: str = "pytorch") -> Any:
     module_name, attribute_path = entry_point.split(":", 1)
     sys.path.insert(0, str(root))
     try:
@@ -25,10 +25,13 @@ def load_adapter(root: Path, entry_point: str) -> Any:
         value = value()
     required = [
         "build_model",
-        "build_optimizer",
         "build_train_batch",
         "training_step",
     ]
+    if kind == "cpu":
+        required.extend(["build_validation_batch", "validation_step"])
+    else:
+        required.append("build_optimizer")
     missing = [name for name in required if not callable(getattr(value, name, None))]
     if missing:
         raise TypeError(f"adapter is missing required callable(s): {', '.join(missing)}")

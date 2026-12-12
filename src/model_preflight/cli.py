@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from collections.abc import Sequence
 
@@ -17,9 +18,11 @@ from model_preflight.version import __version__
 
 EXIT_CODES = {
     OverallStatus.PASS: 0,
+    OverallStatus.PASS_WITH_RISK: 0,
+    OverallStatus.PASS_INCONCLUSIVE: 0,
+    OverallStatus.BLOCK_INCONCLUSIVE: 20,
     OverallStatus.FAIL: 10,
     OverallStatus.INCONCLUSIVE: 20,
-    OverallStatus.INTERNAL_ERROR: 40,
 }
 
 
@@ -36,7 +39,7 @@ def _parser() -> argparse.ArgumentParser:
     command.add_argument("--junit", help="write a JUnit XML report")
     command.add_argument(
         "--format",
-        choices=("text", "json"),
+        choices=("text", "json", "events"),
         default="text",
         help="stdout report format",
     )
@@ -53,6 +56,30 @@ def _parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     arguments = _parser().parse_args(argv)
     try:
+        if arguments.format == "events":
+            if arguments.only:
+                raise ManifestError("--format events requires a full submission contract")
+            from model_preflight.speculative import submit
+
+            handle = submit(arguments.manifest)
+            try:
+                print(json.dumps(handle.initial.to_dict()), flush=True)
+                update = handle.completion.result()
+                if not handle.initial.terminal:
+                    print(json.dumps(update.to_dict()), flush=True)
+            except BaseException:
+                handle.cancel("event_consumer_closed")
+                raise
+            if update.report is not None:
+                if arguments.report:
+                    write_json(update.report, arguments.report)
+                if arguments.junit:
+                    write_junit(update.report, arguments.junit)
+            elif arguments.report or arguments.junit:
+                raise RuntimeError(
+                    "terminal event has no report; requested --report/--junit could not be written"
+                )
+            return EXIT_CODES[OverallStatus(update.status)]
         report = check(
             arguments.manifest,
             only=set(arguments.only) if arguments.only else None,

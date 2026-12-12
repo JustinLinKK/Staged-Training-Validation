@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from model_preflight.core.enums import OverallStatus
+from model_preflight.core.enums import Classification, OverallStatus, StageStatus
 from model_preflight.core.results import PreflightReport
 
 
@@ -33,7 +33,10 @@ class ResultCache:
             return None
 
     def store(self, key: str, report: PreflightReport) -> None:
-        if report.overall_status is OverallStatus.INTERNAL_ERROR:
+        if (report.overall_status is OverallStatus.INCONCLUSIVE
+                or any(stage.status is StageStatus.INTERNAL_ERROR for stage in report.stages)
+                or any(item.classification is Classification.CHECKER_ERROR
+                       for item in report.diagnostics)):
             return
         self.root.mkdir(parents=True, exist_ok=True)
         path = self.root / f"{key}.json"

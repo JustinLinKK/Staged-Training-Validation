@@ -12,6 +12,8 @@ def validate_paths(candidate_root: Path, fixture_root: Path | None) -> None:
         raise ManifestError(f"candidate.root is not a directory: {candidate_root}")
     if fixture_root is not None and not fixture_root.exists():
         raise ManifestError(f"task.fixture_root does not exist: {fixture_root}")
+    if fixture_root is not None and not fixture_root.is_dir():
+        raise ManifestError(f"task.fixture_root is not a directory: {fixture_root}")
 
 
 def validate_thresholds(warning: float, high_risk: float, failure: float | None) -> None:

@@ -1,5 +1,9 @@
 # Candidate adapter API
 
+This interface is retained for component diagnostics. New whole-job integrations use the
+[shared submission contract](manifest.md) and [agent integration workflow](agent-integration.md).
+A component adapter pass does not grant startup admission.
+
 The adapter named by the manifest is instantiated with no arguments inside each worker. Keep
 construction deterministic and use the supplied context mapping:
 

@@ -12,9 +12,11 @@ class StrEnum(str, Enum):
 
 class OverallStatus(StrEnum):
     PASS = "PASS"
+    PASS_WITH_RISK = "PASS_WITH_RISK"
+    PASS_INCONCLUSIVE = "PASS_INCONCLUSIVE"
+    BLOCK_INCONCLUSIVE = "BLOCK_INCONCLUSIVE"
     FAIL = "FAIL"
     INCONCLUSIVE = "INCONCLUSIVE"
-    INTERNAL_ERROR = "INTERNAL_ERROR"
 
 
 class Severity(StrEnum):
@@ -38,6 +40,8 @@ class PolicyMode(StrEnum):
 
 
 class StageName(StrEnum):
+    SUBMISSION_CONTRACT = "submission_contract"
+    STARTUP = "startup"
     STATIC_SOURCE = "static_source"
     CONSTRUCTION = "construction"
     DATA_CONTRACT = "data_contract"
