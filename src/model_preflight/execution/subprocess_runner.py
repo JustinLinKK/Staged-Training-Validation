@@ -17,6 +17,7 @@ from typing import Any
 from model_preflight.core.diagnostics import Diagnostic
 from model_preflight.core.enums import Classification, Severity, StageStatus
 from model_preflight.core.results import StageResult
+from model_preflight.execution.isolation import probe_bubblewrap, resolve_isolation_mode
 from model_preflight.execution.resource_limits import apply_resource_limits
 from model_preflight.execution.timeout import kill_process_group
 from model_preflight.execution.worker_protocol import PROTOCOL_VERSION, WorkerRequest
@@ -89,29 +90,29 @@ def _startup_command(
     request: WorkerRequest, temp_dir: Path, environment: dict[str, str],
 ) -> tuple[list[str], Path]:
     """Preserve logical input paths while giving startup private devices and writes."""
+    mode = resolve_isolation_mode()
     bubblewrap = shutil.which("bwrap")
-    if bubblewrap is None or sys.platform != "linux":
-        raise OSError("CPU startup requires Linux bubblewrap device/network isolation")
+    use_bubblewrap = False
+    if mode == "bubblewrap":
+        if bubblewrap is None or sys.platform != "linux":
+            raise OSError("CPU startup requires Linux bubblewrap device/network isolation")
+        use_bubblewrap = True
+    elif mode == "auto":
+        use_bubblewrap = (
+            sys.platform == "linux"
+            and bubblewrap is not None
+            and probe_bubblewrap(bubblewrap)
+        )
+
     submission = request.manifest["resolved_submission"]
     paths = submission["paths"]
-    environment.update({
-        "MODEL_PREFLIGHT_CPU_ISOLATED": "1", "PYTHONDONTWRITEBYTECODE": "1",
-        "MODEL_PREFLIGHT_DISABLE_NETWORK": "1", "HF_HUB_OFFLINE": "1",
-        "TRANSFORMERS_OFFLINE": "1",
-        "MODEL_PREFLIGHT_HOST_NAMESPACES": json.dumps({
-            name: os.readlink(f"/proc/self/ns/{name}") for name in ("mnt", "pid", "net", "user")
-        }),
-    })
+    workdir = Path(paths["workdir"])
     package_root = str(Path(__file__).resolve().parents[2])
     environment["PYTHONPATH"] = os.pathsep.join(filter(None, (
         package_root, environment.get("PYTHONPATH", ""),
     )))
-    command = [bubblewrap, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
-               "--unshare-user", "--unshare-net", "--unshare-pid", "--unshare-ipc",
-               "--unshare-uts", "--die-with-parent", "--new-session", "--tmpfs", "/tmp",
-               "--tmpfs", "/run", "--bind", str(temp_dir), str(temp_dir)]
-    workdir = Path(paths["workdir"])
-    command.extend(["--ro-bind", str(workdir), str(workdir)])
+
+    private_dirs: dict[str, Path] = {}
     for name in sorted(("output_dir", "scratch_dir"), key=lambda key: len(Path(paths[key]).parts)):
         destination = Path(paths[name])
         if not destination.is_absolute() or str(destination) in {
@@ -119,8 +120,53 @@ def _startup_command(
         }:
             raise OSError(f"unsafe private writable location: {destination}")
         private = temp_dir / name
-        private.mkdir()
-        command.extend(["--bind", str(private), str(destination)])
+        private.mkdir(exist_ok=True)
+        private_dirs[name] = private
+
+    if not use_bubblewrap:
+        resolved_temp = temp_dir.resolve()
+        environment.update({
+            "MODEL_PREFLIGHT_CPU_ISOLATED": "1",
+            "MODEL_PREFLIGHT_ISOLATION_BACKEND": "process_sandbox",
+            "MODEL_PREFLIGHT_HOST_PID": str(os.getpid()),
+            "MODEL_PREFLIGHT_PRIVATE_ROOT": str(resolved_temp),
+            "MODEL_PREFLIGHT_PRIVATE_OUTPUT_DIR": str(private_dirs["output_dir"].resolve()),
+            "MODEL_PREFLIGHT_PRIVATE_SCRATCH_DIR": str(private_dirs["scratch_dir"].resolve()),
+            "CUDA_VISIBLE_DEVICES": "",
+            "NVIDIA_VISIBLE_DEVICES": "void",
+            "HIP_VISIBLE_DEVICES": "",
+            "ROCR_VISIBLE_DEVICES": "",
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "MODEL_PREFLIGHT_DISABLE_NETWORK": "1",
+            "HF_HUB_OFFLINE": "1",
+            "TRANSFORMERS_OFFLINE": "1",
+        })
+        command = [
+            submission["worker"]["python_executable"],
+            "-m",
+            "model_preflight.execution.worker_main",
+        ]
+        return command, workdir
+
+    assert bubblewrap is not None
+    environment.update({
+        "MODEL_PREFLIGHT_CPU_ISOLATED": "1",
+        "MODEL_PREFLIGHT_ISOLATION_BACKEND": "bubblewrap",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "MODEL_PREFLIGHT_DISABLE_NETWORK": "1", "HF_HUB_OFFLINE": "1",
+        "TRANSFORMERS_OFFLINE": "1",
+        "MODEL_PREFLIGHT_HOST_NAMESPACES": json.dumps({
+            name: os.readlink(f"/proc/self/ns/{name}") for name in ("mnt", "pid", "net", "user")
+        }),
+    })
+    command = [bubblewrap, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+               "--unshare-user", "--unshare-net", "--unshare-pid", "--unshare-ipc",
+               "--unshare-uts", "--die-with-parent", "--new-session", "--tmpfs", "/tmp",
+               "--tmpfs", "/run", "--bind", str(temp_dir), str(temp_dir)]
+    command.extend(["--ro-bind", str(workdir), str(workdir)])
+    for name in sorted(("output_dir", "scratch_dir"), key=lambda key: len(Path(paths[key]).parts)):
+        destination = Path(paths[name])
+        command.extend(["--bind", str(private_dirs[name]), str(destination)])
     # A declared scratch directory may also contain source/helpers. Re-expose
     # those immutable files after installing its private writable replacement.
     inputs = [Path(item["path"]) for item in submission["code_files"]]

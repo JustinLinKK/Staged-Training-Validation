@@ -123,25 +123,15 @@ def _identity(request: WorkerRequest, deadline: float) -> dict[str, Any]:
 
 
 def _isolated(stage: StageResult, digest: str) -> None:
+    from model_preflight.execution.isolation import is_valid_isolation_evidence
+
     evidence = stage.evidence
     isolation = evidence.get("isolation", {})
-    names = ("mnt", "pid", "net", "user")
-    namespaces = isolation.get("namespaces", {})
-    _require(type(namespaces) is dict and set(namespaces) == set(names)
-             and all(type(namespaces[name]) is str
-                     and re.fullmatch(rf"{name}:\[[1-9][0-9]*\]", namespaces[name])
-                     for name in names),
-             "phase lacks exact kernel namespace identities")
-    host = {name: os.readlink(f"/proc/self/ns/{name}") for name in names}
-    _require(all(re.fullmatch(rf"{name}:\[[1-9][0-9]*\]", host[name])
-                 and namespaces[name] != host[name] for name in names),
-             "phase namespace identities do not establish host separation")
+    _require(is_valid_isolation_evidence(isolation, require_host_separation=True),
+             "phase isolation evidence does not establish host separation")
     _require(evidence.get("contract_sha256") == digest
              and evidence.get("cuda_execution") == "NOT_RUN"
-             and evidence.get("cuda_initialized") is False
-             and isolation.get("backend") == "bubblewrap"
-             and isolation.get("gpu_devices") == [] and isolation.get("network") == "isolated"
-             and isolation.get("inputs") == "read_only" and isolation.get("writes") == "private",
+             and evidence.get("cuda_initialized") is False,
              "phase lacks contract-bound isolated CPU execution")
 
 

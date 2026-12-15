@@ -89,17 +89,10 @@ def inconclusive_admission(
                 if ("scope" in stage.evidence
                         and stage.evidence["scope"] != "bounded_startup"):
                     reasons.append("startup receipt has an unsupported scope")
+                from model_preflight.execution.isolation import is_valid_isolation_evidence
+
                 isolation = stage.evidence.get("isolation")
-                if ("isolation" in stage.evidence and (
-                        not isinstance(isolation, dict)
-                        or isolation.get("backend") != "bubblewrap"
-                        or isolation.get("gpu_devices") != []
-                        or isolation.get("network") != "isolated"
-                        or isolation.get("inputs") != "read_only"
-                        or isolation.get("writes") != "private"
-                        or not isinstance(isolation.get("namespaces"), dict)
-                        or not all(isolation["namespaces"].get(name)
-                                   for name in ("mnt", "pid", "net", "user")))
+                if ("isolation" in stage.evidence and not is_valid_isolation_evidence(isolation)
                         or stage.evidence.get("cuda_initialized", False) is not False
                         or stage.evidence.get("cuda_execution", "NOT_RUN") != "NOT_RUN"):
                     reasons.append("startup CPU isolation evidence is invalid")

@@ -488,17 +488,11 @@ class PreflightRunner:
                     receipt = startup.evidence
                     required = receipt.get("required_checks")
                     completed = receipt.get("completed_checks")
+                    from model_preflight.execution.isolation import is_valid_isolation_evidence
+
                     isolation = receipt.get("isolation", {})
                     isolated = (
-                        isinstance(isolation, dict)
-                        and isolation.get("backend") == "bubblewrap"
-                        and isolation.get("gpu_devices") == []
-                        and isolation.get("network") == "isolated"
-                        and isolation.get("inputs") == "read_only"
-                        and isolation.get("writes") == "private"
-                        and isinstance(isolation.get("namespaces"), dict)
-                        and all(isolation["namespaces"].get(name)
-                                for name in ("mnt", "pid", "net", "user"))
+                        is_valid_isolation_evidence(isolation)
                         and receipt.get("cuda_execution") == "NOT_RUN"
                         and receipt.get("cuda_initialized") is False
                     )

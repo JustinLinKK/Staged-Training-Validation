@@ -94,10 +94,18 @@ def pipeline_context(
 ) -> dict[str, Any]:
     settings = submission["settings"]
     bounded = settings["parameters"].get("bounded_startup", {}) if cpu_startup else {}
+    paths = dict(submission["paths"])
+    if cpu_startup:
+        private_output = os.environ.get("MODEL_PREFLIGHT_PRIVATE_OUTPUT_DIR", "").strip()
+        private_scratch = os.environ.get("MODEL_PREFLIGHT_PRIVATE_SCRATCH_DIR", "").strip()
+        if private_output:
+            paths["output_dir"] = private_output
+        if private_scratch:
+            paths["scratch_dir"] = private_scratch
     return {
         "submission": submission, "settings": settings, "parameters": settings["parameters"],
         "resources": {item["name"]: item["path"] for item in submission["resources"]},
-        "paths": submission["paths"], "seed": settings["seed"], "mode": "train",
+        "paths": paths, "seed": settings["seed"], "mode": "train",
         "device": "cpu" if cpu_startup else settings["device"],
         "batch_size": (int(bounded.get("training_records", 1)) if reduced_workload else
                        settings["cpu_batch_size"]) if cpu_startup else settings["train_batch_size"],
@@ -955,6 +963,36 @@ def _isolation() -> dict[str, Any]:
     if os.environ.get("MODEL_PREFLIGHT_CPU_ISOLATED") != "1":
         raise StartupFailure("INFRA001", "CPU startup requires OS device isolation", "infra",
                              "INTERNAL_ERROR")
+    backend = os.environ.get("MODEL_PREFLIGHT_ISOLATION_BACKEND", "bubblewrap")
+    if backend == "process_sandbox":
+        try:
+            host_pid = int(os.environ.get("MODEL_PREFLIGHT_HOST_PID", "0"))
+        except ValueError as exc:
+            raise StartupFailure("INFRA001", "CPU startup process isolation was not established",
+                                 "infra", "INTERNAL_ERROR") from exc
+        private_root = os.environ.get("MODEL_PREFLIGHT_PRIVATE_ROOT", "").strip()
+        if (
+            os.environ.get("CUDA_VISIBLE_DEVICES") != ""
+            or os.environ.get("MODEL_PREFLIGHT_DISABLE_NETWORK") != "1"
+            or host_pid <= 0
+            or os.getpid() == host_pid
+            or not private_root
+            or not Path(private_root).is_dir()
+        ):
+            raise StartupFailure("INFRA001", "CPU startup process isolation was not established",
+                                 "infra", "INTERNAL_ERROR")
+        return {
+            "backend": "process_sandbox",
+            "user_namespace_requested": False,
+            "host_pid": host_pid,
+            "worker_pid": os.getpid(),
+            "private_root": private_root,
+            "gpu_devices": [],
+            "network": "isolated",
+            "network_hook": "audit_hook",
+            "inputs": "read_only",
+            "writes": "private",
+        }
     try:
         host = json.loads(os.environ.get("MODEL_PREFLIGHT_HOST_NAMESPACES", "{}"))
         current = {name: os.readlink(f"/proc/self/ns/{name}")
@@ -1181,6 +1219,7 @@ def run_startup(manifest: dict[str, Any], _scenario: dict[str, Any]) -> WorkerRe
         from model_preflight.execution.startup_reductions import startup_reductions
 
         with (patch.object(torch.cuda, "is_available", lambda: False),
+              patch.object(torch.cuda, "device_count", lambda: 0),
               _source_imports(submission), torch.device("cpu"), _observe_io(last_io),
               target_probe if target_probe is not None else nullcontext(), file_limit,
               startup_reductions(submission, context, evidence),
@@ -1223,6 +1262,20 @@ def run_startup(manifest: dict[str, Any], _scenario: dict[str, Any]) -> WorkerRe
             evidence["workflow"] = workflow_evidence(submission, digest, evidence)
         else:
             evidence["gpu_only_risks"] = _startup_gpu_risks(submission, evidence)
+        if evidence["isolation"].get("backend") == "process_sandbox":
+            for item in submission.get("code_files", []):
+                expected_sha = item.get("sha256")
+                path = Path(item["path"])
+                if not isinstance(expected_sha, str) or not path.is_file():
+                    continue
+                actual_sha = hashlib.sha256(path.read_bytes()).hexdigest()
+                if actual_sha != expected_sha.removeprefix("sha256:"):
+                    raise StartupFailure(
+                        "INFRA001",
+                        "candidate modified read-only input code during CPU startup",
+                        "infra",
+                        "INTERNAL_ERROR",
+                    )
         evidence["cuda_initialized"] = torch.cuda.is_initialized()  # type: ignore[no-untyped-call]
         _save_progress(evidence)
         evidence.pop("_progress_path", None)

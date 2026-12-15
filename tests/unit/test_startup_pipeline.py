@@ -252,6 +252,7 @@ def test_private_output_does_not_overwrite_training_output(tmp_path):
 
 def test_missing_bubblewrap_is_infrastructure_not_candidate_failure(tmp_path, monkeypatch):
     manifest = contract(tmp_path)
+    monkeypatch.setenv('MODEL_PREFLIGHT_ISOLATION', 'bubblewrap')
     monkeypatch.setattr('model_preflight.execution.subprocess_runner.shutil.which', lambda _: None)
     result = run(manifest)
     assert result.status is StageStatus.INTERNAL_ERROR
@@ -1039,3 +1040,58 @@ def test_library_not_implemented_remains_inconclusive(tmp_path):
     assert result.status is StageStatus.INCONCLUSIVE, result.to_dict()
     assert result.diagnostics[0].code == 'RUN002'
     assert result.evidence['category'] == 'coverage'
+
+
+def test_process_sandbox_default_avoids_user_namespace_and_preserves_writes(tmp_path, monkeypatch):
+    monkeypatch.delenv('MODEL_PREFLIGHT_ISOLATION', raising=False)
+    monkeypatch.setattr('model_preflight.execution.subprocess_runner.shutil.which', lambda _: None)
+    source = SOURCE.replace(
+        "return torch.nn.Linear(2, 1).to(context['device'])",
+        "from pathlib import Path\n"
+        "    out_dir = Path(context['paths']['output_dir'])\n"
+        "    out_dir.mkdir(parents=True, exist_ok=True)\n"
+        "    (out_dir / 'marker').write_text('mutated')\n"
+        "    return torch.nn.Linear(2, 1).to(context['device'])",
+    )
+    manifest = contract(tmp_path, source)
+    marker = tmp_path / 'outputs' / 'marker'
+    marker.write_text('training')
+    result = run(manifest)
+    assert result.status is StageStatus.PASS, result.to_dict()
+    iso = result.evidence['isolation']
+    assert iso['backend'] == 'process_sandbox'
+    assert iso['user_namespace_requested'] is False
+    assert iso['network'] == 'isolated'
+    assert iso['network_hook'] == 'audit_hook'
+    assert iso['gpu_devices'] == []
+    assert marker.read_text() == 'training'
+
+
+def test_process_sandbox_catches_runtime_value_error_as_confirmed_fail(tmp_path, monkeypatch):
+    from model_preflight.core.enums import Classification
+    monkeypatch.delenv('MODEL_PREFLIGHT_ISOLATION', raising=False)
+    monkeypatch.setattr('model_preflight.execution.subprocess_runner.shutil.which', lambda _: None)
+    source = SOURCE.replace(
+        "def dataset(context):",
+        "def dataset(context):\n    raise ValueError('bad tokenizer config')",
+    )
+    result = run(contract(tmp_path, source))
+    assert result.status is StageStatus.FAIL, result.to_dict()
+    assert result.diagnostics[0].code == 'RUN001'
+    assert result.diagnostics[0].classification is Classification.CONFIRMED
+    assert 'ValueError' in result.diagnostics[0].message
+
+
+def test_process_sandbox_blocks_network_connections(tmp_path, monkeypatch):
+    monkeypatch.delenv('MODEL_PREFLIGHT_ISOLATION', raising=False)
+    monkeypatch.setattr('model_preflight.execution.subprocess_runner.shutil.which', lambda _: None)
+    source = SOURCE.replace(
+        "def dataset(context):",
+        "def dataset(context):\n"
+        "    import socket\n"
+        "    socket.socket(socket.AF_INET, socket.SOCK_STREAM).connect(('127.0.0.1', 1))",
+    )
+    result = run(contract(tmp_path, source))
+    assert result.status is StageStatus.FAIL, result.to_dict()
+    assert result.diagnostics[0].code == 'RUN001'
+    assert 'PermissionError' in result.diagnostics[0].message
