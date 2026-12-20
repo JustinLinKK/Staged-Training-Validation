@@ -140,6 +140,10 @@ def _startup_command(
             "MODEL_PREFLIGHT_DISABLE_NETWORK": "1",
             "HF_HUB_OFFLINE": "1",
             "TRANSFORMERS_OFFLINE": "1",
+            "OMP_NUM_THREADS": "1",
+            "MKL_NUM_THREADS": "1",
+            "OPENBLAS_NUM_THREADS": "1",
+            "TOKENIZERS_PARALLELISM": "false",
         })
         command = [
             submission["worker"]["python_executable"],
@@ -278,6 +282,9 @@ class SubprocessRunner:
                     memory_mb=self.execution.maximum_cpu_memory_mb,
                     maximum_processes=self.execution.maximum_processes,
                     maximum_output_bytes=self.execution.maximum_output_bytes,
+                    apply_nproc_limit=(
+                        environment.get("MODEL_PREFLIGHT_ISOLATION_BACKEND") != "process_sandbox"
+                    ),
                 )
 
             payload_data = request.to_dict()
@@ -289,6 +296,9 @@ class SubprocessRunner:
                     "memory_mb": self.execution.maximum_cpu_memory_mb,
                     "maximum_processes": self.execution.maximum_processes,
                     "maximum_output_bytes": self.execution.maximum_output_bytes,
+                    "apply_nproc_limit": (
+                        environment.get("MODEL_PREFLIGHT_ISOLATION_BACKEND") != "process_sandbox"
+                    ),
                 }
             if backend is not None:
                 payload_data["_abstract_backend"] = backend

@@ -567,7 +567,7 @@ def prepare_pipeline(
         state.evidence["sample_indices"] = list(range(count))
         state.evidence["active_check"] = "transform"
         state.samples = _operation(state, "transform", lambda: [
-            functions["transform"](state.dataset[index], context) for index in range(count)
+            functions["transform"](_dataset_item(state.dataset, index), context) for index in range(count)
         ])
         state.evidence["completed_checks"].append("transform")
         state.batch = _call(state, "collate", state.samples, context)
@@ -684,7 +684,7 @@ def _execute_validation(state: PipelineState, context: dict[str, Any], *,
             state.evidence["active_check"] = "validation_transform"
             transform = state.functions[evidence["callable_selection"]["validation_transform"]]
             samples = _operation(state, "validation_transform", lambda: [
-                transform(dataset[index], context) for index in range(count)
+                transform(_dataset_item(dataset, index), context) for index in range(count)
             ])
             state.evidence["completed_checks"].append("validation_transform")
             state.evidence["active_check"] = "validation_collate"
@@ -805,7 +805,7 @@ def _next_training_batch(state: PipelineState, context: dict[str, Any], start: i
         state.evidence["sample_indices"].extend(indices)
         state.evidence["active_check"] = "transform"
         state.samples = _invoke("transform", lambda: [
-            state.functions["transform"](state.dataset[index], context) for index in indices
+            state.functions["transform"](_dataset_item(state.dataset, index), context) for index in indices
         ])
         state.evidence["completed_checks"].append("transform")
         state.batch = _call(state, "collate", state.samples, context)
@@ -1022,6 +1022,33 @@ def _candidate_not_implemented(error: BaseException, submission: dict[str, Any])
     return any(instruction.offset == trace.tb_lasti and instruction.opname == "RAISE_VARARGS"
                and instruction.arg in (1, 2)
                for instruction in dis.get_instructions(trace.tb_frame.f_code))
+
+
+def _dataset_item(dataset: Any, index: int) -> Any:
+    if hasattr(dataset, "iloc"):
+        return dataset.iloc[index]
+    return dataset[index]
+
+
+def _is_offline_hub_cache_miss(exc: BaseException) -> bool:
+    """Return True when offline preflight prevented fetching an uncached remote HF/timm asset."""
+    name = type(exc).__name__
+    if name in {"LocalEntryNotFoundError", "OfflineModeIsEnabled"}:
+        return True
+    if not isinstance(exc, OSError):
+        return False
+    msg = str(exc).lower()
+    return any(
+        marker in msg
+        for marker in (
+            "cannot find the requested files in the cached path",
+            "does not appear to have a file named",
+            "local_files_only",
+            "offline mode is enabled",
+            "couldn't connect to 'https://huggingface.co'",
+            "failed to establish a new connection",
+        )
+    )
 
 
 def _file_resource_failure(error: BaseException) -> dict[str, Any] | None:
@@ -1312,7 +1339,8 @@ def run_startup(manifest: dict[str, Any], _scenario: dict[str, Any]) -> WorkerRe
             evidence["sample"]["validity"] = "REQUIRES_SAMPLE_ADJUSTMENT"
             failure = StartupFailure("RUN002", "bounded sample needs an adjustment: "
                                      + str(original), "contract", "INCONCLUSIVE")
-        elif (cuda_environment_unavailable(original)
+        elif (_is_offline_hub_cache_miss(original)
+              or cuda_environment_unavailable(original)
               or isinstance(original, MemoryError)
               or isinstance(original, NotImplementedError)
               and not (isinstance(exc, PipelineRaised)

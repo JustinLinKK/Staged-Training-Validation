@@ -6,6 +6,11 @@ import ast
 from pathlib import Path
 from typing import Any
 
+from model_preflight.checks.source.code_quality_db import (
+    check_source_against_code_quality_db,
+    load_code_quality_database,
+    lookup_hardware_capabilities,
+)
 from model_preflight.checks.source.shapes import analyze_shapes, analyze_submission_shapes
 from model_preflight.core.diagnostics import Diagnostic
 from model_preflight.core.enums import Classification, Severity, StageName, StageStatus
@@ -827,9 +832,56 @@ def _dataloader_cuda_worker_diagnostics(
     return diagnostics
 
 
+def _resolve_target_hardware_hint(
+    manifest: Manifest,
+    resolved_submission: dict[str, Any] | None,
+) -> tuple[str | None, str | None]:
+    gpu_name: str | None = None
+    compute_cap: str | None = None
+    if isinstance(resolved_submission, dict):
+        gpu_cfg = (resolved_submission.get("target_environment") or {}).get("gpu") or {}
+        if isinstance(gpu_cfg, dict):
+            raw_name = gpu_cfg.get("name")
+            if isinstance(raw_name, str) and raw_name.strip():
+                gpu_name = raw_name.strip()
+            raw_cc = gpu_cfg.get("compute_capability")
+            if isinstance(raw_cc, str) and raw_cc.strip():
+                compute_cap = raw_cc.strip()
+    if compute_cap is None and manifest.target.profile not in {"", "unknown", "auto"}:
+        name = manifest.target.profile
+        supplied = Path(name).expanduser()
+        if supplied.is_absolute() or supplied.suffix in {".yaml", ".yml"}:
+            prof_path = (
+                supplied.resolve()
+                if supplied.is_absolute()
+                else (manifest.source_path.parent / supplied).resolve()
+            )
+        else:
+            prof_path = Path(__file__).resolve().parents[2] / "profiles" / f"{name}.yaml"
+        if prof_path.is_file():
+            try:
+                import yaml
+
+                prof = yaml.safe_load(prof_path.read_text(encoding="utf-8"))
+                if isinstance(prof, dict):
+                    if gpu_name is None and isinstance(prof.get("name"), str):
+                        gpu_name = prof["name"]
+                    if isinstance(prof.get("compute_capability"), str):
+                        compute_cap = prof["compute_capability"]
+            except (OSError, yaml.YAMLError):
+                pass
+    if compute_cap is None and gpu_name is not None:
+        cap = lookup_hardware_capabilities(gpu_name)
+        if cap and cap.get("compute_capabilities"):
+            compute_cap = str(cap["compute_capabilities"][0])
+    return gpu_name, compute_cap
+
+
 def run_static_checks(manifest: Manifest, *,
                       resolved_submission: dict[str, Any] | None = None) -> StageResult:
     diagnostics: list[Diagnostic] = []
+    target_gpu_name, target_cc = _resolve_target_hardware_hint(manifest, resolved_submission)
+    cq_db = load_code_quality_database()
     entry_path = _entry_module_path(manifest)
     package_path = entry_path.with_suffix("") / "__init__.py"
     if (resolved_submission is None and not entry_path.is_file()
@@ -903,6 +955,15 @@ def run_static_checks(manifest: Manifest, *,
         )
         visitor.visit(tree)
         diagnostics.extend(visitor.diagnostics)
+        diagnostics.extend(
+            check_source_against_code_quality_db(
+                tree,
+                display_path,
+                target_gpu_name=target_gpu_name,
+                target_compute_capability=target_cc,
+                shared_pipeline=(resolved_submission is not None),
+            )
+        )
         diagnostics.extend(_dataloader_cuda_worker_diagnostics(tree, display_path))
         if resolved_submission is None and display_path == entry_path:
             diagnostics.extend(_adapter_signature_diagnostics(tree, adapter_name, display_path))
@@ -959,5 +1020,15 @@ def run_static_checks(manifest: Manifest, *,
         evidence={"python_files_scanned": len(paths), "source_shapes": shape_results,
                   "source_scope": "declared code files and actual shared pipeline"
                   if resolved_submission is not None else "legacy adapter component",
-                  "python_files": [str(path) for path in paths]},
+                  "python_files": [str(path) for path in paths],
+                  "code_quality_db": {
+                      "ruleset_version": cq_db.get("ruleset_version"),
+                      "hardware_profiles_count": len(cq_db.get("hardware_capabilities", {})),
+                      "feature_rules_count": len(cq_db.get("feature_rules", {})),
+                      "code_rules_count": len(cq_db.get("code_rules", [])),
+                      "matched_rules": sorted({
+                          d.code for d in diagnostics
+                          if d.evidence.get("origin") == "hwkd_code_quality_db"
+                      }),
+                  }},
     )

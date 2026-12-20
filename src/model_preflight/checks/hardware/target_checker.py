@@ -265,6 +265,16 @@ def run_target_compatibility_checks(
         gpu = target.get("gpu", {})
         if gpu.get("name"):
             model_cc = rules["gpu_models"].get(gpu_model_key(gpu["name"]))
+            resolution_source = "bundled NVIDIA model registry; no GPU query"
+            if model_cc is None:
+                from model_preflight.checks.source.code_quality_db import lookup_hardware_capabilities
+
+                merged_cap = lookup_hardware_capabilities(gpu["name"])
+                if merged_cap and merged_cap.get("compute_capabilities"):
+                    model_cc = str(merged_cap["compute_capabilities"][0])
+                    resolution_source = (
+                        "merged HWKD + preflight hardware capability database; no GPU query"
+                    )
             if model_cc is None:
                 diagnostics.append(_diagnostic(
                     "GPU101", "Intended GPU model is outside the verified model registry.",
@@ -278,7 +288,7 @@ def run_target_compatibility_checks(
                         declared_compute_capability=gpu["compute_capability"],
                     ))
                 gpu["compute_capability"] = model_cc
-                evidence["gpu_model_resolution"] = "bundled NVIDIA model registry; no GPU query"
+                evidence["gpu_model_resolution"] = resolution_source
         cc = _compute_capability(gpu.get("compute_capability"))
         if cc is None:
             diagnostics.append(_diagnostic("GPU101", "Target compute capability is unknown."))
