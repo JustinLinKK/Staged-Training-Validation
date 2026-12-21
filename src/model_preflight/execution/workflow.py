@@ -14,6 +14,7 @@ from pathlib import Path
 from types import CodeType, FrameType
 from typing import Any
 
+from model_preflight.execution.call_positions import call_position
 from model_preflight.execution.direct_workflow import matrix_rows_binding
 from model_preflight.execution.literal_imports import LiteralImportObserver
 from model_preflight.execution.native_workflow import (
@@ -400,7 +401,15 @@ class WorkflowObserver:
         if self.native is not None:
             self.native.start()
         self.literal_imports.start()
-        sys.settrace(self._trace)
+        # CPython 3.12 enables opcode events only if a frame requests them at settrace.
+        frame = sys._getframe()
+        previous_opcodes = frame.f_trace_opcodes
+        try:
+            frame.f_trace_opcodes = True
+            sys.settrace(self._trace)
+        finally:
+            frame.f_trace_opcodes = previous_opcodes
+            del frame
         return self
 
     def __exit__(self, *_args: Any) -> None:
@@ -438,11 +447,9 @@ class WorkflowObserver:
                 self.instructions[frame.f_code] = {}
                 if calls:
                     for instruction in dis.get_instructions(frame.f_code):
-                        position = getattr(instruction, "positions", None)
-                        if position and instruction.opname in {"CALL", "CALL_FUNCTION",
-                                                               "CALL_METHOD"}:
-                            call = calls.get((position.lineno, position.end_lineno,
-                                              position.col_offset, position.end_col_offset))
+                        position = call_position(frame.f_code, instruction)
+                        if position is not None:
+                            call = calls.get(position)
                             if call is not None:
                                 self.instructions[frame.f_code][instruction.offset] = call
             role = self.codes.get(frame.f_code)

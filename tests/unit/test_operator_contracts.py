@@ -92,6 +92,7 @@ def test_cuda_generator_only_supplies_randperm_metadata_and_restores_type():
     (RuntimeError('Found no NVIDIA driver on your system'), True),
     (RuntimeError('CUDA error: device-side assert triggered'), False),
     (AssertionError('Torch not compiled with CUDA enabled'), True),
+    (RuntimeError('PyTorch is not linked with support for cuda devices'), True),
 ])
 def test_missing_cuda_is_distinct_from_candidate_errors(exception, unavailable):
     assert cuda_environment_unavailable(exception) is unavailable

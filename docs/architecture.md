@@ -46,9 +46,10 @@ successful FP32 reference does not prove target precision or kernel correctness.
 
 ## Isolation and retained component interfaces
 
-Startup uses Linux bubblewrap with read-only inputs, private writable paths, isolated devices/PIDs
-and no network. A missing isolation prerequisite blocks startup rather than falling back to an
-unsandboxed import. Worker requests/results use JSON, with bounded time, memory and process budgets.
+Startup uses a separate process with private output paths and Python audit hooks by default.
+The optional Linux bubblewrap mode requires read-only inputs, private writable paths, isolated
+devices/PIDs and no network. Missing bubblewrap prerequisites block startup in that mode.
+Worker requests/results use JSON, with bounded time, memory and process budgets.
 These controls are not a complete security boundary against hostile native code; see
 [security](security.md) for deployment requirements.
 

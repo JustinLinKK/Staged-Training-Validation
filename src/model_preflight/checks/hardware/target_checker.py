@@ -302,7 +302,9 @@ def run_target_compatibility_checks(
             model_cc = rules["gpu_models"].get(gpu_model_key(gpu["name"]))
             resolution_source = "bundled NVIDIA model registry; no GPU query"
             if model_cc is None:
-                from model_preflight.checks.source.code_quality_db import lookup_hardware_capabilities
+                from model_preflight.checks.source.code_quality_db import (
+                    lookup_hardware_capabilities,
+                )
 
                 merged_cap = lookup_hardware_capabilities(gpu["name"])
                 if merged_cap and merged_cap.get("compute_capabilities"):

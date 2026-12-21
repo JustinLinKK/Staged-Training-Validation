@@ -17,6 +17,7 @@ from pathlib import Path
 from types import CodeType, FrameType, FunctionType
 from typing import Any
 
+from model_preflight.execution.call_positions import call_position
 from model_preflight.execution.native_workflow import (
     NativeProgramObserver,
     _at,
@@ -46,6 +47,23 @@ def _expression(text: str) -> ast.expr:
 def _codes(code: CodeType) -> list[CodeType]:
     return [code, *(child for value in code.co_consts if isinstance(value, CodeType)
                     for child in _codes(value))]
+
+
+def _has_qualname(code: CodeType, expected: str) -> bool:
+    name = getattr(code, 'co_qualname', None)
+    if name is not None:
+        return bool(name == expected)
+    # Python 3.10 stores the method inside its owner's compiled constants.
+    # Never trust the mutable function.__qualname__ for an installed export.
+    path = Path(code.co_filename)
+    parent = compile(path.read_bytes(), str(path), 'exec', dont_inherit=True, optimize=0)
+    for part in expected.split('.'):
+        matches = [child for child in parent.co_consts
+                   if isinstance(child, CodeType) and child.co_name == part]
+        if len(matches) != 1:
+            return False
+        parent = matches[0]
+    return _code_sha256(parent) == _code_sha256(code)
 
 
 def _owned_function(function: Any, seen: set[int] | None = None) -> Any:
@@ -439,10 +457,9 @@ class RefitProgramObserver(NativeProgramObserver):
         for name in ('fit', 'predict_proba'):
             owner = next(cls for cls in self.estimator.__mro__ if name in vars(cls))
             function = getattr(self.estimator, name)
-            if (getattr(_leaf(function).__code__, 'co_qualname', None) !=
-                    owner.__qualname__ + '.' + name):
+            if not _has_qualname(_leaf(function).__code__, owner.__qualname__ + '.' + name):
                 raise ValueError('estimator method does not match its owned class definition')
-        if getattr(_leaf(self.metric_function).__code__, 'co_qualname', None) != 'roc_auc_score':
+        if not _has_qualname(_leaf(self.metric_function).__code__, 'roc_auc_score'):
             raise ValueError('native AUC export was rebound to another dependency function')
         self.functions = {'refit': self.fit_function, 'test_predict': self.predict_function,
                           'metric': self.metric_function}
@@ -480,8 +497,8 @@ class RefitProgramObserver(NativeProgramObserver):
                     or not _constructor_closure(constructor, self.estimator)
                     or hasattr(constructor, '__wrapped__')
                     or hasattr(constructor, '__signature__')
-                    or getattr(constructor.__code__, 'co_qualname', None) !=
-                    self.estimator.__qualname__ + '.__init__'):
+                    or not _has_qualname(constructor.__code__,
+                                         self.estimator.__qualname__ + '.__init__')):
                 raise ValueError('replacement requires the exact ordinary installed constructor')
             self.replacement_init = constructor
             self.replacement_auth = _owned_function(constructor)
@@ -537,12 +554,10 @@ class RefitProgramObserver(NativeProgramObserver):
         assert constructor is not None
         if event == 'call' and parent is not None and id(parent) == record['frame']:
             instruction = _instruction(parent)
-            position = getattr(instruction, 'positions', None)
+            position = call_position(parent.f_code, instruction) if instruction else None
             if (record['model'] is not None or frame.f_code is not constructor.__code__
-                    or instruction is None or not instruction.opname.startswith('CALL')
                     or position is None
-                    or (position.lineno, position.col_offset,
-                        position.end_lineno, position.end_col_offset)
+                    or (position[0], position[2], position[1], position[3])
                     != record['constructor_site']
                     or type(self.estimator) not in {type, ABCMeta}
                     or type(self.estimator).__call__ is not type.__call__
@@ -568,7 +583,8 @@ class RefitProgramObserver(NativeProgramObserver):
             record['failed'] = True
         if event == 'return':
             instruction = _instruction(frame)
-            normal = not record['failed'] and instruction and instruction.opname == 'RETURN_VALUE'
+            normal = (not record['failed'] and instruction
+                      and instruction.opname in {'RETURN_VALUE', 'RETURN_CONST'})
             if id(frame) == record.get('constructor_frame'):
                 record['constructor_returned'] = bool(normal and arg is None)
             else:
@@ -638,7 +654,7 @@ class RefitProgramObserver(NativeProgramObserver):
             module = sys.modules.get('sklearn.model_selection')
             if (module is None or getattr(module, 'train_test_split', None) is not function
                     or not isinstance(function, FunctionType)
-                    or getattr(_leaf(function).__code__, 'co_qualname', None) != 'train_test_split'
+                    or not _has_qualname(_leaf(function).__code__, 'train_test_split')
                     or frame.f_code is not function.__code__):
                 raise ValueError('native capped split callable was replaced')
             assert self.population_profile is not None
@@ -688,7 +704,8 @@ class RefitProgramObserver(NativeProgramObserver):
         if event != 'return':
             return True
         instruction = _instruction(frame)
-        if record['failed'] or instruction is None or instruction.opname != 'RETURN_VALUE':
+        if (record['failed'] or instruction is None
+                or instruction.opname not in {'RETURN_VALUE', 'RETURN_CONST'}):
             raise ValueError('native capped split did not return normally')
         if level == len(record['functions']) - 1:
             values = frame.f_locals
@@ -841,7 +858,7 @@ class RefitProgramObserver(NativeProgramObserver):
             module = sys.modules.get('sklearn.model_selection')
             if (module is None or getattr(module, 'train_test_split', None) is not function
                     or not isinstance(function, FunctionType)
-                    or getattr(_leaf(function).__code__, 'co_qualname', None) != 'train_test_split'
+                    or not _has_qualname(_leaf(function).__code__, 'train_test_split')
                     or frame.f_code is not function.__code__):
                 raise ValueError('native array split callable was replaced')
             functions = [function]
@@ -874,7 +891,8 @@ class RefitProgramObserver(NativeProgramObserver):
         if event != 'return':
             return True
         instruction = _instruction(frame)
-        if record['failed'] or instruction is None or instruction.opname != 'RETURN_VALUE':
+        if (record['failed'] or instruction is None
+                or instruction.opname not in {'RETURN_VALUE', 'RETURN_CONST'}):
             raise ValueError('native array split did not return normally')
         if level == len(record['functions']) - 1:
             values = frame.f_locals
@@ -900,7 +918,7 @@ class RefitProgramObserver(NativeProgramObserver):
                           returned_arrays[1], returned_arrays[1]),
                     (train, valid, train, valid), strict=True):
                 bound = _array_binding(value, len(index))
-                if bound != _array_binding(full[index], len(index)):
+                if full is None or bound != _array_binding(full[index], len(index)):
                     raise ValueError('native split result differs from actual selected indices')
                 bindings.append(bound)
             record.update(returned=arg, bindings=bindings, train_indices=train.copy(),
@@ -980,23 +998,22 @@ class RefitProgramObserver(NativeProgramObserver):
         if key in self.active:
             record = self.active[key]
             selected = self.spec['scope'] == '<module>' or not record.get('module')
-            values = {**frame.f_globals, **frame.f_locals}
             if (selected and event == 'opcode' and record['phase'] == 'preparation'
                     and _at(frame, self.spec['call_sites']['preparation_capture'])):
-                self._capture(values)
+                self._capture({**frame.f_globals, **frame.f_locals})
             if event == 'exception':
                 record['failed'] = True
             if event == 'return':
                 instruction = _instruction(frame)
                 if record['phase'] == 'entrypoint':
                     if (record.get('failed') or not instruction
-                            or instruction.opname != 'RETURN_VALUE'):
+                            or instruction.opname not in {'RETURN_VALUE', 'RETURN_CONST'}):
                         self.errors.append('native scope did not return normally')
                     elif selected:
-                        self.full_values = dict(values)
+                        self.full_values = {**frame.f_globals, **frame.f_locals}
                         self.completed.append('scope_return')
                     if record.get('module') and not record.get('failed') and instruction \
-                            and instruction.opname == 'RETURN_VALUE':
+                            and instruction.opname in {'RETURN_VALUE', 'RETURN_CONST'}:
                         self.completed.append('program_return')
                 self.active.pop(key)
             return True
@@ -1004,7 +1021,6 @@ class RefitProgramObserver(NativeProgramObserver):
             record = self.active[id(parent)]
             if record['phase'] != 'entrypoint':
                 return False
-            values = {**parent.f_globals, **parent.f_locals}
             roles = ['fit', 'heldout_predict', 'metric',
                      *(['replacement'] if self.spec.get('replacement_estimator') else []),
                      'refit', 'test_predict',
@@ -1014,6 +1030,7 @@ class RefitProgramObserver(NativeProgramObserver):
                         else self.spec['call_sites'][role])]
             if not matching:
                 return False
+            values = {**parent.f_globals, **parent.f_locals}
             pending = [role for role in roles if role not in self.completed]
             if not pending or pending[0] not in matching:
                 raise ValueError('native refit roles were repeated, skipped or reordered')

@@ -6,8 +6,6 @@ import copy
 import hashlib
 import importlib.metadata
 import json
-import os
-import re
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any

@@ -32,7 +32,7 @@ def consumer(request):
 
 @pytest.fixture
 def evidence(monkeypatch):
-    monkeypatch.setattr(api.os, 'readlink', lambda path: f'{Path(path).name}:[1]')
+    monkeypatch.setattr('os.readlink', lambda path: f'{Path(path).name}:[1]')
     return {'contract_sha256': 'contract', 'cuda_execution': 'NOT_RUN',
             'cuda_initialized': False, 'isolation': {
                 'backend': 'bubblewrap', 'gpu_devices': [], 'network': 'isolated',
@@ -44,14 +44,15 @@ def test_actual_producer_namespace_strings_are_accepted(consumer, evidence, monk
     monkeypatch.setenv('MODEL_PREFLIGHT_CPU_ISOLATED', '1')
     monkeypatch.setenv('MODEL_PREFLIGHT_HOST_NAMESPACES', json.dumps({
         name: f'{name}:[1]' for name in ('mnt', 'pid', 'net', 'user')}))
-    monkeypatch.setattr(startup_pipeline.os, 'readlink', lambda path: f'{Path(path).name}:[2]')
+    monkeypatch.setattr('os.readlink', lambda path: f'{Path(path).name}:[2]')
     monkeypatch.setattr(Path, 'glob', lambda _self, _pattern: iter(()))
     evidence['isolation'] = startup_pipeline._isolation()
-    monkeypatch.setattr(api.os, 'readlink', lambda path: f'{Path(path).name}:[1]')
+    monkeypatch.setattr('os.readlink', lambda path: f'{Path(path).name}:[1]')
     consumer(evidence)
 
 
-def test_real_bubblewrap_receipt_is_accepted_without_candidate_execution(tmp_path):
+def test_real_bubblewrap_receipt_is_accepted_without_candidate_execution(tmp_path, monkeypatch):
+    monkeypatch.setenv('MODEL_PREFLIGHT_ISOLATION', 'bubblewrap')
     workdir, private = tmp_path / 'contract', tmp_path / 'private'
     workdir.mkdir()
     private.mkdir()
@@ -88,7 +89,7 @@ print(json.dumps(_isolation()))
 def test_missing_or_host_equal_namespace_is_rejected(consumer, evidence, name):
     missing = copy.deepcopy(evidence)
     missing['isolation']['namespaces'].pop(name)
-    with pytest.raises(ValueError, match='kernel namespace'):
+    with pytest.raises(ValueError, match='isolation evidence does not establish host separation'):
         consumer(missing)
     evidence['isolation']['namespaces'][name] = f'{name}:[1]'
     with pytest.raises(ValueError, match='host separation'):
@@ -99,7 +100,7 @@ def test_missing_or_host_equal_namespace_is_rejected(consumer, evidence, name):
                                  'mnt:[-2]', 'mnt:[2]\n', 'mnt:[２]'])
 def test_legacy_boolean_and_malformed_identity_are_rejected(consumer, evidence, value):
     evidence['isolation']['namespaces']['mnt'] = value
-    with pytest.raises(ValueError, match='kernel namespace'):
+    with pytest.raises(ValueError, match='isolation evidence does not establish host separation'):
         consumer(evidence)
 
 
@@ -107,7 +108,7 @@ def test_legacy_boolean_and_malformed_identity_are_rejected(consumer, evidence, 
     name: f'{name}:[2]' for name in ('mnt', 'pid', 'net', 'user', 'ipc')}])
 def test_namespace_map_requires_exact_expected_names(consumer, evidence, namespaces):
     evidence['isolation']['namespaces'] = namespaces
-    with pytest.raises(ValueError, match='kernel namespace'):
+    with pytest.raises(ValueError, match='isolation evidence does not establish host separation'):
         consumer(evidence)
 
 
@@ -118,7 +119,7 @@ def test_host_identity_must_be_available_and_valid(consumer, evidence, monkeypat
             raise OSError('namespace unavailable')
         return 'namespace-isolated'
 
-    monkeypatch.setattr(api.os, 'readlink', readlink)
+    monkeypatch.setattr('os.readlink', readlink)
     with pytest.raises((ValueError, OSError)):
         consumer(evidence)
 
@@ -128,7 +129,7 @@ def test_host_identity_must_be_available_and_valid(consumer, evidence, monkeypat
                                      ('writes', 'host')])
 def test_valid_namespaces_do_not_replace_other_sandbox_guards(consumer, evidence, key, value):
     evidence['isolation'][key] = value
-    with pytest.raises(ValueError, match='CPU.*evidence|CPU execution'):
+    with pytest.raises(ValueError, match='isolation evidence does not establish host separation'):
         consumer(evidence)
 
 

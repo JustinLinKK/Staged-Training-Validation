@@ -167,17 +167,29 @@ def _extract_constants(tree: ast.Module) -> tuple[dict[str, Any], set[str], set[
             return True, expr.value
         if isinstance(expr, ast.Name) and expr.id in consts:
             return True, consts[expr.id]
-        if isinstance(expr, ast.Attribute) and isinstance(expr.value, ast.Name):
-            if expr.value.id in torch_aliases and expr.attr in {"bfloat16", "float16", "float32"}:
-                return True, f"torch.{expr.attr}"
+        if (
+            isinstance(expr, ast.Attribute)
+            and isinstance(expr.value, ast.Name)
+            and expr.value.id in torch_aliases
+            and expr.attr in {"bfloat16", "float16", "float32"}
+        ):
+            return True, f"torch.{expr.attr}"
         return False, None
 
     for stmt in tree.body:
-        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+        if (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+        ):
             ok, val = _eval_simple(stmt.value)
             if ok:
                 consts[stmt.targets[0].id] = val
-        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
+        elif (
+            isinstance(stmt, ast.AnnAssign)
+            and isinstance(stmt.target, ast.Name)
+            and stmt.value is not None
+        ):
             ok, val = _eval_simple(stmt.value)
             if ok:
                 consts[stmt.target.id] = val
@@ -223,9 +235,12 @@ def _test_has_bf16_guard(test: ast.AST) -> bool:
 
 def _has_deberta_reference(tree: ast.Module) -> bool:
     for node in ast.walk(tree):
-        if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            if "deberta" in node.value.lower():
-                return True
+        if (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and "deberta" in node.value.lower()
+        ):
+            return True
     return False
 
 
@@ -299,9 +314,13 @@ class _CodeQualityVisitor(ast.NodeVisitor):
             return node.value
         if isinstance(node, ast.Name) and node.id in self.consts:
             return self.consts[node.id]
-        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
-            if node.value.id in self.torch_aliases and node.attr in {"bfloat16", "float16", "float32"}:
-                return f"torch.{node.attr}"
+        if (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id in self.torch_aliases
+            and node.attr in {"bfloat16", "float16", "float32"}
+        ):
+            return f"torch.{node.attr}"
         return None
 
     def _active_autocast(self) -> tuple[bool, str | None]:
@@ -438,7 +457,9 @@ class _CodeQualityVisitor(ast.NodeVisitor):
                 "transformers.AdamW was removed in transformers >= 4.50; use torch.optim.AdamW",
                 node,
                 operation="from transformers import AdamW",
-                extra_evidence={"transformers_version": ".".join(str(x) for x in self.transformers_version)},
+                extra_evidence={
+                    "transformers_version": ".".join(str(x) for x in self.transformers_version)
+                },
             )
         self.generic_visit(node)
 
@@ -459,9 +480,13 @@ class _CodeQualityVisitor(ast.NodeVisitor):
         sname = _short_name(node.func)
 
         # Track GradScaler usage
-        if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
-            if node.func.value.id in self._scaler_names and node.func.attr in {"scale", "step", "update"}:
-                self._scaler_used_names.add(node.func.value.id)
+        if (
+            isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id in self._scaler_names
+            and node.func.attr in {"scale", "step", "update"}
+        ):
+            self._scaler_used_names.add(node.func.value.id)
 
         # Track autocast dtype occurrences and check target GPU compatibility
         ac = self._autocast_info(node)
@@ -476,45 +501,54 @@ class _CodeQualityVisitor(ast.NodeVisitor):
                         and self._bf16_guard_depth == 0
                         and self._try_except_depth == 0
                     ):
+                        target_cc = f"{self.target_cc[0]}.{self.target_cc[1]}"
                         self._add(
                             "HWK_GPU_PREC001",
-                            f"torch.bfloat16 autocast requires compute capability >= 8.0 (target is {self.target_cc[0]}.{self.target_cc[1]})",
+                            "torch.bfloat16 autocast requires compute capability >= 8.0 "
+                            f"(target is {target_cc})",
                             node,
                             operation=full_name,
-                            extra_evidence={"precision": "bf16", "target_cc": f"{self.target_cc[0]}.{self.target_cc[1]}"},
+                            extra_evidence={"precision": "bf16", "target_cc": target_cc},
                         )
                 elif dtype == "torch.float16":
                     self._fp16_autocast_nodes.append(node)
                     if self.file_has_deberta:
                         self._add(
                             "HWK_DEBERTA_FP16001",
-                            "DeBERTa paired with FP16 autocast risks attention overflow/NaN; prefer BF16 (SM >= 8.0) or FP32",
+                            "DeBERTa paired with FP16 autocast risks attention overflow/NaN; "
+                            "prefer BF16 (SM >= 8.0) or FP32",
                             node,
                             operation=full_name,
                         )
 
         # FP8 / NVFP4 target compatibility checks
-        if sname in {"fp8_autocast", "DelayedScaling"} and self._try_except_depth == 0:
-            if self.target_cc is not None and self.target_cc < (8, 9):
-                self._add(
-                    "HWK_GPU_PREC001",
-                    f"FP8 requires compute capability >= 8.9 (target is {self.target_cc[0]}.{self.target_cc[1]})",
-                    node,
-                    operation=full_name,
-                    extra_evidence={"precision": "fp8", "target_cc": f"{self.target_cc[0]}.{self.target_cc[1]}"},
-                )
+        if (
+            sname in {"fp8_autocast", "DelayedScaling"}
+            and self._try_except_depth == 0
+            and self.target_cc is not None
+            and self.target_cc < (8, 9)
+        ):
+            target_cc = f"{self.target_cc[0]}.{self.target_cc[1]}"
+            self._add(
+                "HWK_GPU_PREC001",
+                f"FP8 requires compute capability >= 8.9 (target is {target_cc})",
+                node,
+                operation=full_name,
+                extra_evidence={"precision": "fp8", "target_cc": target_cc},
+            )
         if (
             self.target_cc is not None
             and self.target_cc < (10, 0)
             and self._try_except_depth == 0
             and ("nvfp4" in full_name.lower() or sname.lower() == "nvfp4")
         ):
+            target_cc = f"{self.target_cc[0]}.{self.target_cc[1]}"
             self._add(
                 "HWK_GPU_PREC001",
-                f"NVFP4 requires compute capability >= 10.0 (target is {self.target_cc[0]}.{self.target_cc[1]})",
+                f"NVFP4 requires compute capability >= 10.0 (target is {target_cc})",
                 node,
                 operation=full_name,
-                extra_evidence={"precision": "nvfp4", "target_cc": f"{self.target_cc[0]}.{self.target_cc[1]}"},
+                extra_evidence={"precision": "nvfp4", "target_cc": target_cc},
             )
 
         # HWK_AMP_BCE001: BCELoss / binary_cross_entropy inside active autocast
@@ -528,7 +562,8 @@ class _CodeQualityVisitor(ast.NodeVisitor):
             if is_bce:
                 self._add(
                     "HWK_AMP_BCE001",
-                    "BCELoss / binary_cross_entropy is unsafe inside active autocast; use BCEWithLogitsLoss or autocast(enabled=False)",
+                    "BCELoss / binary_cross_entropy is unsafe inside active autocast; "
+                    "use BCEWithLogitsLoss or autocast(enabled=False)",
                     node,
                     operation=full_name or sname,
                 )
@@ -558,7 +593,8 @@ class _CodeQualityVisitor(ast.NodeVisitor):
                 if use_fast_val is not False:
                     self._add(
                         "HWK_TOK_FAST001",
-                        f"AutoTokenizer.from_pretrained({model_val!r}) requires tiktoken unless use_fast=False is passed",
+                        f"AutoTokenizer.from_pretrained({model_val!r}) requires tiktoken "
+                        "unless use_fast=False is passed",
                         node,
                         operation="AutoTokenizer.from_pretrained",
                         extra_evidence={"model_name": model_val},
@@ -570,11 +606,14 @@ class _CodeQualityVisitor(ast.NodeVisitor):
             and isinstance(node.func, ast.Attribute)
             and not self.file_has_autocast
             and isinstance(node.func.value, ast.Name)
-            and any(tok in node.func.value.id.lower() for tok in ("model", "net", "backbone", "encoder"))
+            and any(
+                tok in node.func.value.id.lower() for tok in ("model", "net", "backbone", "encoder")
+            )
         ):
             self._add(
                 "HWK_MODEL_HALF001",
-                f"Whole-model {full_name}() cast without autocast risks numerical instability; keep FP32 weights with autocast",
+                f"Whole-model {full_name}() cast without autocast risks numerical instability; "
+                "keep FP32 weights with autocast",
                 node,
                 operation=full_name,
             )
@@ -604,7 +643,8 @@ class _CodeQualityVisitor(ast.NodeVisitor):
             node = self._scaler_nodes.get(active_scalers[0]) or self._bf16_autocast_nodes[0]
             self._add(
                 "HWK_BF16_SCALER001",
-                "Active GradScaler combined with BF16-only autocast is unnecessary; omit GradScaler for BF16",
+                "Active GradScaler combined with BF16-only autocast is unnecessary; "
+                "omit GradScaler for BF16",
                 node,
                 operation="GradScaler",
                 extra_evidence={"scalers": sorted(active_scalers)},

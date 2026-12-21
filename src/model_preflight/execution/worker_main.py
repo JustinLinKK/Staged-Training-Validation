@@ -7,6 +7,7 @@ protocol channel.
 
 from __future__ import annotations
 
+import errno
 import json
 import math
 import os
@@ -59,6 +60,40 @@ def _candidate_call(area: str, function: Callable[..., Any], *args: Any, **kwarg
         return function(*args, **kwargs)
     except BaseException as exc:
         raise CandidateRaised(area, exc, traceback.format_exc()) from exc
+
+
+def _private_writes(event: str, args: tuple[Any, ...], *, root: Path) -> None:
+    """Keep ordinary Python file mutations in the disposable process worker's tree."""
+    if event != "open" and not event.startswith("os."):
+        return
+
+    def check(path: Any, directory: int | None = None) -> None:
+        if isinstance(path, int):
+            target = Path(f"/proc/self/fd/{path}")
+        else:
+            target = Path(os.fsdecode(path))
+            if not target.is_absolute() and directory is not None and directory >= 0:
+                target = Path(f"/proc/self/fd/{directory}") / target
+        resolved = target.resolve()
+        if resolved.is_relative_to(root):
+            return
+        if event == "open" and str(resolved) in {"/dev/null", "/dev/full"}:
+            return
+        raise OSError(errno.EROFS, os.strerror(errno.EROFS), path)
+
+    if event == "open":
+        if (isinstance(args[0], (str, bytes)) and
+                args[2] & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND)):
+            check(args[0])
+    elif event in {"os.remove", "os.rmdir", "os.mkdir", "os.chmod", "os.chown", "os.utime"}:
+        check(args[0], args[-1])
+    elif event in {"os.rename", "os.link"}:
+        check(args[0], args[2])
+        check(args[1], args[3])
+    elif event == "os.symlink":
+        check(args[1], args[2])
+    elif event == "os.truncate":
+        check(args[0])
 
 
 def _block_network(
@@ -1461,12 +1496,15 @@ def main() -> None:
             from model_preflight.execution.startup_pipeline import StartupFailure, _isolation
 
             try:
-                _isolation()
+                isolation = _isolation()
             except StartupFailure:
                 pass  # run_startup reports the failed isolation check.
             else:
                 # Capture the private root before candidate code can change TMPDIR.
                 ipc_root = Path(tempfile.gettempdir()).resolve()
+                if isolation["backend"] == "process_sandbox":
+                    ipc_root = Path(isolation["private_root"]).resolve()
+                    sys.addaudithook(partial(_private_writes, root=ipc_root))
         sys.addaudithook(partial(_block_network, ipc_root=ipc_root))
     try:
         response = _run(request)

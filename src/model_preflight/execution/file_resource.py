@@ -14,9 +14,11 @@ from pathlib import Path
 from resource import RLIMIT_FSIZE, getrlimit
 from signal import getsignal as _getsignal
 from signal import signal as _signal
+from sys import exc_info as _exc_info
 from types import CodeType, FrameType, FunctionType, TracebackType
 from typing import Any
 
+from model_preflight.execution.call_positions import call_position
 from model_preflight.execution.pinned_workflow import _code_sha256, _compiled
 
 
@@ -46,12 +48,22 @@ class TorchFileLimitObserver:
         self.save_code: CodeType | None = None
         self.write_code: CodeType | None = None
         self.exit_code: CodeType | None = None
+        self.trace_code: CodeType | None = None
         self.position: tuple[int | None, ...] = ()
         self.writer_type: Any = None
         self.writer_context_type: Any = None
         self.storage_type: Any = None
         self.storage_nbytes: Any = None
         try:
+            from model_preflight.execution import startup_pipeline
+
+            operation = vars(startup_pipeline)["_operation"]
+            if type(operation) is not FunctionType:
+                return
+            self.trace_code = next(item for item in operation.__code__.co_consts
+                                   if isinstance(item, CodeType) and item.co_name == "trace")
+            self.slots.append((startup_pipeline, "_operation", operation))
+            self.functions.append((operation, operation.__code__))
             serialization = torch.serialization
             path = Path(serialization.__file__).resolve(strict=True)
             distribution = importlib.metadata.distribution("torch")
@@ -176,13 +188,34 @@ class TorchFileLimitObserver:
                 self.previous(number, frame)
 
     def _capture(self, frame: FrameType) -> None:
-        if frame.f_back is None:
-            return
         caller = frame.f_back
+        if caller is None:
+            return
+        # Python 3.12 can deliver the pending signal in our cleanup-entry tracer.
+        if (frame.f_code is self.trace_code and frame.f_locals.get("event") == "call"
+                and frame.f_locals["frame"] is caller
+                and caller.f_code is self.exit_code):
+            frame = caller
+            caller = frame.f_back
+            if caller is None:
+                return
         offset = frame.f_lasti
         original: BaseException | None = None
         writer_context = None
-        if frame.f_code is self.exit_code:
+        if frame.f_code is self.save_code:
+            # Python 3.10 delivers the pending signal while save unwinds _save.
+            kind, error, trace = _exc_info()
+            if (kind is not RuntimeError or type(error) is not RuntimeError
+                    or trace is None or trace is not error.__traceback__
+                    or trace.tb_frame is not frame or trace.tb_lasti != offset
+                    or trace.tb_next is None or trace.tb_next.tb_next is not None):
+                return
+            original, caller = error, frame
+            trace = trace.tb_next
+            frame, offset = trace.tb_frame, trace.tb_lasti
+            if frame.f_back is not caller:
+                return
+        elif frame.f_code is self.exit_code:
             # CPython can deliver the pending signal only as native cleanup starts.
             instruction = _instruction(frame.f_code, offset)
             arguments = frame.f_locals.get("args")
@@ -206,10 +239,8 @@ class TorchFileLimitObserver:
         if frame.f_code is not self.write_code:
             return
         instruction = _instruction(frame.f_code, offset)
-        position = getattr(instruction, "positions", None)
-        if (instruction is None or instruction.opname != "CALL" or position is None
-                or (position.lineno, position.end_lineno, position.col_offset,
-                    position.end_col_offset) != self.position
+        if (instruction is None or instruction.opname not in {"CALL", "CALL_METHOD"}
+                or call_position(frame.f_code, instruction) != self.position
                 or caller.f_code is not self.save_code):
             return
         writer = frame.f_locals.get("zip_file")

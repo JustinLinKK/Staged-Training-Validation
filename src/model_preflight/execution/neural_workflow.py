@@ -19,6 +19,7 @@ from pathlib import Path
 from types import CodeType, FrameType
 from typing import Any
 
+from model_preflight.execution.call_positions import call_position
 from model_preflight.execution.neural_program_profile import extract_split_program_profile
 from model_preflight.execution.pinned_workflow import (
     NativeBatchBinding,
@@ -230,10 +231,8 @@ class NeuralWorkflowObserver:
             if instruction and instruction.opname in {
                 "CALL", "CALL_KW", "CALL_FUNCTION", "CALL_FUNCTION_KW", "CALL_METHOD",
             }:
-                position = getattr(instruction, "positions", None)
-                if position is not None:
-                    span = (position.lineno, position.end_lineno,
-                            position.col_offset, position.end_col_offset)
+                span = call_position(frame.f_code, instruction)
+                if span is not None:
                     site_operation = self.sites.get(span)
                     if site_operation is not None:
                         if key in self.pending:

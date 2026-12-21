@@ -14,6 +14,7 @@ from sys import setprofile as _SET_PROFILE
 from types import CodeType, FrameType, FunctionType, ModuleType
 from typing import Any
 
+from model_preflight.execution.call_positions import call_position
 from model_preflight.execution.installed_hooks import SixImporterRegistration, _same
 from model_preflight.execution.native_workflow import _instruction
 from model_preflight.execution.pinned_workflow import _code_sha256, _compiled, _constant
@@ -122,13 +123,10 @@ class LiteralImportObserver:
         if filename not in self.sites:
             return None
         instruction = _instruction(frame)
-        position = getattr(instruction, 'positions', None)
-        if (instruction is None
-                or instruction.opname not in {'CALL', 'CALL_FUNCTION', 'CALL_METHOD'}
-                or position is None):
+        if instruction is None:
             return None
-        return self.sites[filename].get((position.lineno, position.end_lineno,
-                                        position.col_offset, position.end_col_offset))
+        position = call_position(frame.f_code, instruction)
+        return self.sites[filename].get(position) if position is not None else None
 
     def _profile(self, frame: FrameType, event: str, arg: Any) -> None:
         if self.active and self.six_registration is not None:

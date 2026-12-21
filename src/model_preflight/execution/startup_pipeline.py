@@ -99,13 +99,6 @@ def pipeline_context(
     settings = submission["settings"]
     bounded = settings["parameters"].get("bounded_startup", {}) if cpu_startup else {}
     paths = dict(submission["paths"])
-    if cpu_startup:
-        private_output = os.environ.get("MODEL_PREFLIGHT_PRIVATE_OUTPUT_DIR", "").strip()
-        private_scratch = os.environ.get("MODEL_PREFLIGHT_PRIVATE_SCRATCH_DIR", "").strip()
-        if private_output:
-            paths["output_dir"] = private_output
-        if private_scratch:
-            paths["scratch_dir"] = private_scratch
     return {
         "submission": submission, "settings": settings, "parameters": settings["parameters"],
         "resources": {item["name"]: item["path"] for item in submission["resources"]},
@@ -114,7 +107,7 @@ def pipeline_context(
         "batch_size": (int(bounded.get("training_records", 1)) if reduced_workload else
                        settings["cpu_batch_size"]) if cpu_startup else settings["train_batch_size"],
         "accumulation_steps": 1 if cpu_startup else settings.get("train_accumulation_steps", 1),
-        "precision": ("fp32" if cpu_startup and submission["kind"] != "triton"
+        "precision": ("fp32" if cpu_startup and submission.get("kind") != "triton"
                       else settings["precision"]),
         "bounded_startup": cpu_startup,
         "reduced_workload": reduced_workload,
@@ -638,7 +631,8 @@ def prepare_pipeline(
         state.evidence["sample_indices"] = list(range(count))
         state.evidence["active_check"] = "transform"
         state.samples = _operation(state, "transform", lambda: [
-            functions["transform"](_dataset_item(state.dataset, index), context) for index in range(count)
+            functions["transform"](_dataset_item(state.dataset, index), context)
+            for index in range(count)
         ])
         state.evidence["completed_checks"].append("transform")
         state.batch = _call(state, "collate", state.samples, context)
@@ -876,7 +870,8 @@ def _next_training_batch(state: PipelineState, context: dict[str, Any], start: i
         state.evidence["sample_indices"].extend(indices)
         state.evidence["active_check"] = "transform"
         state.samples = _invoke("transform", lambda: [
-            state.functions["transform"](_dataset_item(state.dataset, index), context) for index in indices
+            state.functions["transform"](_dataset_item(state.dataset, index), context)
+            for index in indices
         ])
         state.evidence["completed_checks"].append("transform")
         state.batch = _call(state, "collate", state.samples, context)
@@ -1329,6 +1324,12 @@ def run_startup(manifest: dict[str, Any], _scenario: dict[str, Any]) -> WorkerRe
         if digest != manifest["submission_contract_sha256"]:
             raise StartupFailure("INFRA002", "resolved contract changed before worker execution",
                                  "infra", "INTERNAL_ERROR")
+        if evidence["isolation"].get("backend") == "process_sandbox":
+            # Use the same private paths for the candidate, IO observers and full CPU workflow.
+            paths = dict(submission["paths"])
+            paths["output_dir"] = os.environ["MODEL_PREFLIGHT_PRIVATE_OUTPUT_DIR"]
+            paths["scratch_dir"] = os.environ["MODEL_PREFLIGHT_PRIVATE_SCRATCH_DIR"]
+            submission = {**submission, "paths": paths}
         evidence["contract_sha256"] = digest
         evidence["required_checks"] = required_checks(submission["kind"], submission["pipeline"])
         evidence["completed_checks"] = []

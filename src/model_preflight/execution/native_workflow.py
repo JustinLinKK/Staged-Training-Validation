@@ -17,6 +17,7 @@ from pathlib import Path
 from types import CodeType, FrameType
 from typing import Any
 
+from model_preflight.execution.call_positions import call_position
 from model_preflight.execution.pinned_workflow import (
     PinnedProgram,
     capture_native_batch,
@@ -48,13 +49,10 @@ def _instruction(frame: FrameType) -> dis.Instruction | None:
 
 def _at(frame: FrameType, site: dict[str, int]) -> bool:
     instruction = _instruction(frame)
-    if instruction is None or instruction.opname != 'CALL':
+    if instruction is None:
         return False
-    position = getattr(instruction, 'positions', None)
-    if position is None:
-        return False
-    return (position.lineno, position.col_offset, position.end_lineno,
-            position.end_col_offset) == _site(site)
+    return call_position(frame.f_code, instruction) == (
+        site['line'], site['end_line'], site['column'], site['end_column'])
 
 
 def _names(call: ast.Call) -> list[str]:
@@ -264,7 +262,8 @@ class NativeProgramObserver:
                 self._capture(frame.f_globals)
             if event == 'return':
                 instruction = _instruction(frame)
-                if phase == 'entrypoint' and instruction and instruction.opname == 'RETURN_VALUE':
+                if (phase == 'entrypoint' and instruction
+                        and instruction.opname in {'RETURN_VALUE', 'RETURN_CONST'}):
                     self.full_values = dict(frame.f_globals)
                     self.completed.append('program_return')
                 self.active.pop(key)

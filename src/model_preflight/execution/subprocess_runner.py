@@ -150,6 +150,9 @@ def _startup_command(
             "-m",
             "model_preflight.execution.worker_main",
         ]
+        for name, private in private_dirs.items():
+            if workdir == Path(paths[name]):
+                return command, private
         return command, workdir
 
     assert bubblewrap is not None

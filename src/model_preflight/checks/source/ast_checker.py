@@ -141,11 +141,12 @@ class _Visitor(ast.NodeVisitor):
                 self.data_loaders.discard(binding.arg)
                 if binding.arg == "torch":
                     self.torch_import = False
-            elif isinstance(binding, (ast.Import, ast.ImportFrom)):
-                if any((alias.asname or alias.name.split('.')[0]) == "torch"
-                       and (isinstance(binding, ast.ImportFrom) or alias.name != "torch")
-                       for alias in binding.names):
-                    self.torch_import = False
+            elif isinstance(binding, (ast.Import, ast.ImportFrom)) and any(
+                (alias.asname or alias.name.split('.')[0]) == "torch"
+                and (isinstance(binding, ast.ImportFrom) or alias.name != "torch")
+                for alias in binding.names
+            ):
+                self.torch_import = False
         self.generic_visit(node)
 
     def _worker_count_only(self, node: ast.Call) -> bool:

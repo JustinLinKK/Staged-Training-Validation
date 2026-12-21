@@ -124,7 +124,7 @@ def host_records(tmp_path, monkeypatch):
     original = {'status': 'PASS', 'source_hashes': profile.source_hashes}
     monkeypatch.setattr(composition, 'prove_original_split', lambda *_args: original)
     monkeypatch.setattr(composition, 'prove_batch_grammar', lambda *_args: grammar)
-    monkeypatch.setattr(composition.os, 'readlink', lambda path: f'{Path(path).name}:[1]')
+    monkeypatch.setattr('os.readlink', lambda path: f'{Path(path).name}:[1]')
     isolation = {'backend': 'bubblewrap', 'gpu_devices': [], 'network': 'isolated',
                  'inputs': 'read_only', 'writes': 'private',
                  'namespaces': {name: f'{name}:[2]' for name in ('mnt', 'pid', 'net', 'user')}}

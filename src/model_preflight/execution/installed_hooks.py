@@ -11,6 +11,7 @@ from pathlib import Path
 from types import BuiltinMethodType, CodeType, FrameType, FunctionType, ModuleType
 from typing import Any
 
+from model_preflight.execution.call_positions import call_position
 from model_preflight.execution.native_workflow import _instruction
 from model_preflight.execution.pinned_workflow import _code_sha256, _compiled, _constant
 
@@ -78,10 +79,8 @@ class SixImporterRegistration:
         calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
                  and ast.unparse(node) == 'sys.meta_path.append(_importer)']
         instruction = _instruction(frame)
-        position = getattr(instruction, 'positions', None)
-        if (len(calls) != 1 or instruction is None or instruction.opname != 'CALL'
-                or position is None or (position.lineno, position.end_lineno,
-                    position.col_offset, position.end_col_offset) != (
+        if (len(calls) != 1 or instruction is None
+                or call_position(frame.f_code, instruction) != (
                         calls[0].lineno, calls[0].end_lineno,
                         calls[0].col_offset, calls[0].end_col_offset)):
             raise ValueError('registration did not execute the exact installed append call')

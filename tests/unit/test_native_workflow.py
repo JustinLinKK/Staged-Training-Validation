@@ -1,4 +1,5 @@
 import ast
+import dis
 import hashlib
 from contextlib import suppress
 from pathlib import Path
@@ -7,6 +8,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from model_preflight.execution.call_positions import call_position
 from model_preflight.execution.native_workflow import validate_native_sites
 from model_preflight.execution.workflow import WorkflowObserver, inspect_workflow_sources
 from model_preflight.manifest.submission import current_worker_identity, validate_submission
@@ -150,6 +152,16 @@ def observe(submission, context, namespace):
         observer.bind(state)
         namespace['train'](state, context)
     return observer.result('exact-contract')
+
+
+def test_nested_calls_on_one_line_keep_distinct_source_spans(tmp_path):
+    source = "result = obj.fit(step(x), step(y))\n"
+    path = tmp_path / "calls.py"
+    path.write_text(source)
+    code = compile(source, str(path), "exec")
+    spans = [call_position(code, item) for item in dis.get_instructions(code)
+             if item.opname.startswith("CALL")]
+    assert spans == [(1, 1, 17, 24), (1, 1, 26, 33), (1, 1, 9, 34)]
 
 
 def test_full_native_metric_suffix_and_value_equal_shared_batches(tmp_path):

@@ -113,7 +113,7 @@ def host_phases(monkeypatch):
         return copy.deepcopy(identity)
 
     monkeypatch.setattr(api, '_identity', snapshot)
-    monkeypatch.setattr(api.os, 'readlink', lambda path: f'{Path(path).name}:[1]')
+    monkeypatch.setattr('os.readlink', lambda path: f'{Path(path).name}:[1]')
     evidence = {'contract_sha256': 'contract', 'cuda_execution': 'NOT_RUN',
                 'cuda_initialized': False, 'isolation': {
                     'backend': 'bubblewrap', 'gpu_devices': [], 'network': 'isolated',

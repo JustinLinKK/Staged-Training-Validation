@@ -113,9 +113,15 @@ loss.backward()
 def test_hwk_api_adamw_version_and_try_except_guard():
     bad = "from transformers import AdamW\n"
     diags = _check(bad, transformers_version=(4, 57, 1))
-    assert any(d.code == "HWK_API_ADAMW001" and d.classification is Classification.CONFIRMED for d in diags)
+    assert any(
+        d.code == "HWK_API_ADAMW001" and d.classification is Classification.CONFIRMED
+        for d in diags
+    )
 
-    assert not [d for d in _check(bad, transformers_version=(4, 49, 0)) if d.code == "HWK_API_ADAMW001"]
+    assert not [
+        d for d in _check(bad, transformers_version=(4, 49, 0))
+        if d.code == "HWK_API_ADAMW001"
+    ]
 
     guarded = """
 try:
@@ -123,7 +129,10 @@ try:
 except ImportError:
     from torch.optim import AdamW
 """
-    assert not [d for d in _check(guarded, transformers_version=(4, 57, 1)) if d.code == "HWK_API_ADAMW001"]
+    assert not [
+        d for d in _check(guarded, transformers_version=(4, 57, 1))
+        if d.code == "HWK_API_ADAMW001"
+    ]
 
 
 def test_hwk_gpu_precision_compatibility():
@@ -133,8 +142,14 @@ with torch.amp.autocast('cuda', dtype=torch.bfloat16):
     pass
 """
     diags_v100 = _check(bf16_code, target_compute_capability="7.0")
-    assert any(d.code == "HWK_GPU_PREC001" and d.classification is Classification.CONFIRMED for d in diags_v100)
-    assert not [d for d in _check(bf16_code, target_compute_capability="8.0") if d.code == "HWK_GPU_PREC001"]
+    assert any(
+        d.code == "HWK_GPU_PREC001" and d.classification is Classification.CONFIRMED
+        for d in diags_v100
+    )
+    assert not [
+        d for d in _check(bf16_code, target_compute_capability="8.0")
+        if d.code == "HWK_GPU_PREC001"
+    ]
 
     bf16_guarded = """
 import torch
@@ -143,7 +158,10 @@ if torch.cuda.is_bf16_supported():
     with torch.amp.autocast('cuda', dtype=torch.bfloat16):
         pass
 """
-    assert not [d for d in _check(bf16_guarded, target_compute_capability="7.0") if d.code == "HWK_GPU_PREC001"]
+    assert not [
+        d for d in _check(bf16_guarded, target_compute_capability="7.0")
+        if d.code == "HWK_GPU_PREC001"
+    ]
 
     fp8_code = """
 import transformer_engine.pytorch as te
@@ -154,7 +172,10 @@ with te.fp8_autocast():
         d.code == "HWK_GPU_PREC001"
         for d in _check(fp8_code, target_compute_capability="8.0")
     )
-    assert not [d for d in _check(fp8_code, target_compute_capability="8.9") if d.code == "HWK_GPU_PREC001"]
+    assert not [
+        d for d in _check(fp8_code, target_compute_capability="8.9")
+        if d.code == "HWK_GPU_PREC001"
+    ]
 
 
 def test_hwk_deberta_v3_tokenizer_missing_tiktoken():
@@ -174,7 +195,10 @@ from transformers import AutoTokenizer
 MODEL_NAME = "microsoft/deberta-v3-base"
 tok = AutoTokenizer.from_pretrained(MODEL_NAME, use_fast=False)
 """
-    assert not [d for d in _check(good_slow, missing_packages={"tiktoken"}) if d.code == "HWK_TOK_FAST001"]
+    assert not [
+        d for d in _check(good_slow, missing_packages={"tiktoken"})
+        if d.code == "HWK_TOK_FAST001"
+    ]
 
     good_try = """
 from transformers import AutoTokenizer
@@ -183,7 +207,10 @@ try:
 except ValueError:
     tok = AutoTokenizer.from_pretrained("microsoft/deberta-v3-small", use_fast=False)
 """
-    assert not [d for d in _check(good_try, missing_packages={"tiktoken"}) if d.code == "HWK_TOK_FAST001"]
+    assert not [
+        d for d in _check(good_try, missing_packages={"tiktoken"})
+        if d.code == "HWK_TOK_FAST001"
+    ]
 
 
 def test_hwk_informational_advisories_never_error():
@@ -233,7 +260,9 @@ def test_target_checker_falls_back_to_merged_hwkd_gpu_db():
 
 def test_apply_resource_limits_respects_apply_nproc_limit_flag(monkeypatch):
     calls = []
-    monkeypatch.setattr(resource_limits.resource, "setrlimit", lambda kind, vals: calls.append((kind, vals)))
+    monkeypatch.setattr(
+        resource_limits.resource, "setrlimit", lambda kind, vals: calls.append((kind, vals))
+    )
     monkeypatch.setattr(resource_limits.os, "getuid", lambda: 1002)
 
     resource_limits.apply_resource_limits(
@@ -256,9 +285,11 @@ def test_apply_resource_limits_respects_apply_nproc_limit_flag(monkeypatch):
     assert any(kind == resource.RLIMIT_NPROC for kind, _ in calls)
 
 
-def test_subprocess_runner_passes_apply_nproc_limit_false_for_process_sandbox(tmp_path: Path, monkeypatch):
+def test_subprocess_runner_passes_apply_nproc_limit_false_for_process_sandbox(
+    tmp_path: Path, monkeypatch,
+):
     import json
-    from types import SimpleNamespace
+
     from model_preflight.execution import subprocess_runner as sr
     from model_preflight.execution.worker_protocol import WorkerRequest
     from model_preflight.manifest.models import ExecutionConfig
@@ -338,5 +369,8 @@ def test_dataset_item_supports_dataframe_iloc_and_offline_hf_marker():
     assert _dataset_item(df, 0) == {"text": "a"}
     assert _dataset_item([10, 20], 1) == 20
     assert _is_offline_hub_cache_miss(
-        OSError("roberta-base does not appear to have a file named pytorch_model.bin or model.safetensors.")
+        OSError(
+            "roberta-base does not appear to have a file named pytorch_model.bin "
+            "or model.safetensors."
+        )
     ) is True

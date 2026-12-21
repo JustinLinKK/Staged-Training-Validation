@@ -326,7 +326,7 @@ class PreflightRunner:
             "fixture_hash": self.fixture_hash,
             "manifest": self.manifest.to_dict(),
             "checker_version": __version__,
-            "analysis_revision": 71,
+            "analysis_revision": 72,
             "operator_evidence_hashes": evidence_hashes,
             "torch_version": _distribution_version("torch"),
             "triton_version": _distribution_version("triton"),

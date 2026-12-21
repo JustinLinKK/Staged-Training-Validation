@@ -17,13 +17,15 @@ modules into the runtime package or change their import paths as a documentation
 ## Editable setup and verification
 
 ```bash
-python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
-python -m pip install -e '.[dev,triton]'
+python -m pip install torch==2.11.0 torchvision==0.26.0 -e '.[dev,triton]'
 ruff check .
 mypy src/model_preflight
 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m pytest
 python -m build
 ```
+
+The full suite uses the Linux CUDA-enabled PyTorch 2.11.0 wheel for its FakeTensor
+contracts and the Triton CPU interpreter. The tests run without a physical GPU.
 
 Install bubblewrap and enable the required user namespaces for the bubblewrap controls.
 Do not disable isolation to make a test pass. The existing `environment.yml` is an optional Conda alternative. Optional native Mamba and

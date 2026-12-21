@@ -341,8 +341,8 @@ class _Evaluator:
                     or type(scalar) not in {int, float} or not math.isfinite(scalar)
                     or type(scalar) is int and not -(2**63) <= scalar < 2**63):
                 raise _Unknown("wrapper tensor arithmetic requires a floating tensor and scalar")
-            allocation = (None if any(size is None for size in tensor.shape)
-                          else math.prod(tensor.shape))
+            sizes = tuple(size for size in tensor.shape if size is not None)
+            allocation = math.prod(sizes) if len(sizes) == len(tensor.shape) else None
             return _Tensor(tensor.shape, tensor.dtype, allocation, storage_offset=0)
         a, b = _block(left), _block(right)
         if a.pointer and b.pointer:

@@ -2356,12 +2356,13 @@ class Interpreter:
             elif key == "value":
                 if not (number(value) or numbers(value) or value == "random"):
                     raise Unsupported("transform erasing value")
-            elif key == "dtype":
-                if not isinstance(value, Symbol) or value.name not in {
+            elif key == "dtype" and (
+                not isinstance(value, Symbol) or value.name not in {
                     f"torch.{dtype}" for dtype in {"float16", "float32", "float64", "bfloat16",
                                                   "uint8", "int8", "int16", "int32", "int64"}
-                }:
-                    raise Unsupported("transform dtype")
+                }
+            ):
+                raise Unsupported("transform dtype")
         return Transform(name, args, kw)
 
     def transform(self, value: Transform, args: list[Any], kw: dict[str, Any],

@@ -7,7 +7,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from importlib.machinery import ModuleSpec
 from types import ModuleType
-from typing import Any
+from typing import TYPE_CHECKING, Any, TypeAlias
 from unittest.mock import PropertyMock, patch
 
 
@@ -24,6 +24,7 @@ def cuda_environment_unavailable(exception: BaseException) -> bool:
     return isinstance(exception, (RuntimeError, AssertionError, ImportError, OSError)) and any(
         term in message for term in (
             "torch not compiled with cuda enabled", "found no nvidia driver",
+            "pytorch is not linked with support for cuda devices",
             "no cuda gpus are available", "cuda driver version is insufficient",
             "libcudart.so", "libcuda.so", "cuda_home environment variable is not set",
         )
@@ -319,7 +320,12 @@ def abstract_contracts(used: list[str] | None = None) -> Iterator[list[str]]:
     original_generator = torch.Generator
     generators_by_pointer: dict[int, Any] = {}
 
-    class GeneratorType(type):
+    if TYPE_CHECKING:
+        GeneratorMeta: TypeAlias = type
+    else:
+        GeneratorMeta = type(original_generator)
+
+    class GeneratorType(GeneratorMeta):
         def __instancecheck__(cls, instance: Any) -> bool:
             return isinstance(instance, original_generator)
 

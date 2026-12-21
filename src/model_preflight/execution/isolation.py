@@ -111,8 +111,6 @@ def is_valid_isolation_evidence(
             or worker_pid == host_pid
         ):
             return False
-        if require_host_separation and worker_pid == os.getpid():
-            return False
-        return True
+        return not (require_host_separation and worker_pid == os.getpid())
 
     return False

@@ -119,8 +119,9 @@ Declare algorithm-specific minimum samples and coupled model overrides in the co
 of replacing the model or inventing inputs. The legacy full-workflow flag does not launch extra
 training, cross-validation, full-data refits or prediction export during default admission.
 
-Runtime code sees CPU-only devices, private writable paths, read-only declared inputs and no
-network. `torch.cuda.is_available()` resolves to false in CPU startup. Custom CUDA operators need
+The process worker redirects writes to private output and scratch paths and uses Python audit
+hooks. See the [security model](docs/security.md) for OS-level isolation requirements.
+`torch.cuda.is_available()` resolves to false in CPU startup. Custom CUDA operators need
 declared CPU references; successful CPU references do not certify the CUDA implementation.
 FP32 startup does not establish target precision numerics, convergence or full-data feasibility.
 
