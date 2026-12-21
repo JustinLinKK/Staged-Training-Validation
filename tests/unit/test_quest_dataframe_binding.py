@@ -219,7 +219,7 @@ def test_mixed_frame_flags_and_object_bits_are_part_of_the_binding(change):
         original = frame['text'].to_numpy(copy=False)
         buffer = np.empty(6, dtype=object)
         buffer[::2], buffer[1::2] = original, 'unused'
-        values = pd.arrays.StringArray(buffer[::2], dtype=pd.StringDtype(storage='python')) \
+        values = pd.array(buffer, dtype=frame['text'].dtype, copy=False)[::2] \
             if change == 'python_string_stride' else buffer[::2]
         value['features']['matrix'] = pd.DataFrame({
             'text': pd.Series(values, index=frame.index, dtype=frame['text'].dtype, copy=False),

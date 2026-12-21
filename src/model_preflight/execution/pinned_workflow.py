@@ -262,7 +262,7 @@ def _string_column_binding(series: Any) -> dict[str, Any]:
     dtype = series.dtype
     if type(dtype) is pd.StringDtype:
         array = series.array
-        if dtype.storage != "python" or type(array) is not pd.arrays.StringArray:
+        if dtype.storage != "python" or type(array) is not dtype.construct_array_type():
             raise ValueError("native string column storage is unsupported")
         buffer = array._ndarray
         storage: dict[str, Any] = {"storage": dtype.storage, "na_value": scalar(dtype.na_value),
