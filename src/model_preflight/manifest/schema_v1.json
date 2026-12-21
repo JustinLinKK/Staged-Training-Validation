@@ -19,7 +19,7 @@
       "properties": {
         "id": {"type": "string", "minLength": 1},
         "root": {"type": "string", "minLength": 1},
-        "kind": {"enum": ["pytorch", "cpu"], "default": "pytorch"},
+        "kind": {"enum": ["pytorch", "cpu", "triton"], "default": "pytorch"},
         "adapter": {
           "type": "string",
           "pattern": "^[A-Za-z_][A-Za-z0-9_.]*:[A-Za-z_][A-Za-z0-9_.]*$"
@@ -747,7 +747,7 @@
       "properties": {
         "workflow": {"$ref": "#/$defs/native_workflow"},
         "version": {"const": 1},
-        "kind": {"enum": ["pytorch", "cpu"]},
+        "kind": {"enum": ["pytorch", "cpu", "triton"]},
         "entrypoint": {
           "type": "string",
           "pattern": "^[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*$"
@@ -853,8 +853,8 @@
         "pipeline": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["dataset", "transform", "collate", "model"],
           "properties": {
+            "inputs": {"$ref": "#/$defs/submission/properties/entrypoint"},
             "dataset": {
               "type": "string",
               "pattern": "^[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*$"
@@ -926,8 +926,19 @@
       "allOf": [
         {
           "if": {"properties": {"kind": {"const": "pytorch"}}},
-          "then": {"properties": {"pipeline": {"required": ["optimizer", "forward", "loss"]}}},
-          "else": {"properties": {"pipeline": {"required": ["fit", "predict"]}}}
+          "then": {"properties": {"pipeline": {"required": ["dataset", "transform", "collate", "model", "optimizer", "forward", "loss"]}}}
+        },
+        {
+          "if": {"properties": {"kind": {"const": "cpu"}}},
+          "then": {"properties": {"pipeline": {"required": ["dataset", "transform", "collate", "model", "fit", "predict"]}}}
+        },
+        {
+          "if": {"properties": {"kind": {"const": "triton"}}},
+          "then": {"required": ["operators"], "properties": {
+            "pipeline": {"required": ["inputs"], "maxProperties": 1},
+            "operators": {"minProperties": 1},
+            "inputs": {"properties": {"target": {"type": "null"}}}
+          }}
         }
       ]
     },
@@ -1010,7 +1021,26 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["implementation", "cpu_reference", "inputs", "gradient_inputs"],
+      "allOf": [{
+        "if": {"required": ["backend"], "properties": {"backend": {"const": "triton"}}},
+        "then": {"required": ["triton"]},
+        "else": {"not": {"required": ["triton"]}}
+      }],
       "properties": {
+        "backend": {"enum": ["opaque", "triton"]},
+        "triton": {
+          "type": "object", "additionalProperties": false, "required": ["kernels"],
+          "properties": {
+            "kernels": {"type": "array", "minItems": 1, "uniqueItems": true,
+              "items": {"$ref": "#/$defs/submission/properties/entrypoint"}},
+            "configurations": {"type": "object", "additionalProperties": {
+              "type": "object", "additionalProperties": {"type": ["integer", "number", "boolean", "string"]}
+            }},
+            "rtol": {"type": "number", "minimum": 0},
+            "atol": {"type": "number", "minimum": 0}
+          },
+          "dependentRequired": {"rtol": ["atol"], "atol": ["rtol"]}
+        },
         "implementation": {"$ref": "#/$defs/submission/properties/entrypoint"},
         "cpu_reference": {"$ref": "#/$defs/submission/properties/entrypoint"},
         "inputs": {
@@ -1022,7 +1052,17 @@
             "required": ["shape", "dtype"],
             "properties": {
               "shape": {"type": "array", "items": {"type": ["integer", "null"], "minimum": 0}},
-              "dtype": {"enum": ["bool", "uint8", "int8", "int16", "int32", "int64", "float16", "float32", "float64", "bfloat16"]}
+              "dtype": {"enum": ["bool", "uint8", "int8", "int16", "int32", "int64", "float16", "float32", "float64", "bfloat16"]},
+              "layout": {
+                "type": "object", "additionalProperties": false,
+                "required": ["stride", "storage_offset", "storage_size"],
+                "properties": {
+                  "stride": {"type": "array", "items": {"type": "integer", "minimum": 0}},
+                  "storage_offset": {"type": "integer", "minimum": 0},
+                  "storage_size": {"type": "integer", "minimum": 0},
+                  "alias_of": {"type": "integer", "minimum": 0}
+                }
+              }
             }
           }
         },
@@ -1040,7 +1080,12 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["shape", "dtype"],
+      "allOf": [{
+        "if": {"required": ["tensor_layout"]},
+        "then": {"properties": {"dtype": {"not": {"enum": ["string", "dataframe"]}}}}
+      }],
       "properties": {
+        "tensor_layout": {"const": "strided"},
         "shape": {
           "type": "array",
           "items": {"oneOf": [{"const": "batch"}, {"type": "integer", "minimum": 1}, {"type": "null"}]}

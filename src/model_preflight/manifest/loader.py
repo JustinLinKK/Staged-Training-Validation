@@ -60,7 +60,11 @@ def validate_scenario_parameters(value: Any) -> None:
 def load_manifest(path: str | Path) -> Manifest:
     source_path = Path(path).expanduser().resolve()
     try:
-        raw = yaml.safe_load(source_path.read_text(encoding="utf-8"))
+        text = source_path.read_text(encoding="utf-8")
+        try:
+            raw = json.loads(text)
+        except json.JSONDecodeError:
+            raw = yaml.safe_load(text)
     except OSError as exc:
         raise ManifestError(f"cannot read manifest {source_path}: {exc}") from exc
     except yaml.YAMLError as exc:

@@ -2,6 +2,7 @@ include CHANGELOG.md CITATION.cff README-lightning.md environment.yml
 include Dockerfile .dockerignore preflight.py plugin.py cpu_probe.py
 recursive-include docker Dockerfile.*
 recursive-include docs *.md *.png *.svg *.pdf
+include docs/evaluation/triton*.csv
 recursive-include examples *.py *.yaml *.md *.csv
 recursive-include scripts *.py
 recursive-include tests *.py *.yaml

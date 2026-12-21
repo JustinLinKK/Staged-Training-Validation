@@ -12,6 +12,7 @@ from model_preflight.checks.source.code_quality_db import (
     lookup_hardware_capabilities,
 )
 from model_preflight.checks.source.shapes import analyze_shapes, analyze_submission_shapes
+from model_preflight.checks.source.triton import analyze_triton
 from model_preflight.core.diagnostics import Diagnostic
 from model_preflight.core.enums import Classification, Severity, StageName, StageStatus
 from model_preflight.core.results import StageResult
@@ -909,6 +910,7 @@ def run_static_checks(manifest: Manifest, *,
                        for part in path.relative_to(manifest.candidate.root).parts)
         )
     shape_results: list[dict[str, Any]] = []
+    triton_result: dict[str, Any] = {}
     trees: dict[Path, ast.Module] = {}
     entry_module, adapter_name = manifest.candidate.adapter.split(":", 1)
     entry_path = Path(*entry_module.split(".")).with_suffix(".py")
@@ -985,6 +987,20 @@ def run_static_checks(manifest: Manifest, *,
                         evidence={"backend": "source_shapes", "candidate_imported": False},
                     ))
 
+    if resolved_submission is not None and any(
+        declaration.get("backend") == "triton"
+        for declaration in resolved_submission.get("operators", {}).values()
+    ):
+        triton_result = analyze_triton(trees, resolved_submission)
+        handled = set(triton_result["handled_import_paths"])
+        diagnostics = [item for item in diagnostics if not (
+            item.code == "GPU003" and item.operation == "import"
+            and item.evidence.get("import", "").split(".")[0] == "triton"
+            and item.file is not None
+            and str(manifest.candidate.root / item.file) in handled
+        )]
+        diagnostics.extend(triton_result.pop("diagnostics"))
+
     if resolved_submission is not None and resolved_submission["kind"] == "pytorch":
         result = analyze_submission_shapes(trees, resolved_submission)
         shape_results.append(result)
@@ -1018,6 +1034,7 @@ def run_static_checks(manifest: Manifest, *,
         status=status,
         diagnostics=diagnostics,
         evidence={"python_files_scanned": len(paths), "source_shapes": shape_results,
+                  **({"triton": triton_result} if triton_result else {}),
                   "source_scope": "declared code files and actual shared pipeline"
                   if resolved_submission is not None else "legacy adapter component",
                   "python_files": [str(path) for path in paths],

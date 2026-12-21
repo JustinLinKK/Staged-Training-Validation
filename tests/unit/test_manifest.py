@@ -25,6 +25,16 @@ def test_total_deadline_defaults_to_three_hundred_seconds():
     assert load_manifest(FIXTURES / "valid.yaml").execution.total_timeout_seconds == 300
 
 
+@pytest.mark.parametrize("suffix", [".json", ".yaml"])
+@pytest.mark.parametrize("value", [1e-5, 1e20])
+def test_json_scientific_notation_preserves_numbers(tmp_path, suffix, value):
+    raw = load_manifest(FIXTURES / "valid.yaml").to_dict()
+    raw["scenarios"]["parameters"] = {"learning_rate": value}
+    path = tmp_path / ("preflight" + suffix)
+    path.write_text(json.dumps(raw))
+    assert load_manifest(path).scenarios.parameters["learning_rate"] == value
+
+
 @pytest.mark.parametrize("enabled", [True, False])
 def test_reduced_workload_defaults_on_and_roundtrips(tmp_path, enabled):
     manifest = load_manifest(FIXTURES / "valid.yaml")

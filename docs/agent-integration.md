@@ -1,5 +1,9 @@
 # Integrating staged validation into an MLE agent
 
+For explicit Triton kernels, including kernels called by PyTorch models, see the
+[Triton contract and integration guide](triton.md). The same speculative admission,
+background checking and cancellation lifecycle applies to these mixed dependencies.
+
 This guide describes the current contract-based workflow. It replaces the v0.2 adapter-only
 `STATIC_PASS` / `FULL_PASS` integration. The Python import remains `model_preflight`; the
 repository is [Staged-Training-Validation](https://github.com/JustinLinKK/Staged-Training-Validation).
@@ -60,10 +64,10 @@ python -c 'import model_preflight; print(model_preflight.__version__)'
 ```
 
 Use Linux or WSL2 and the interpreter that will execute the candidate's shared hooks. Install
-candidate dependencies there. Bounded startup requires bubblewrap (`bwrap`), working user
-namespaces and the declared local assets. Runtime code executes with CPU-only device visibility,
-read-only declared inputs, private writable paths and network isolation. Do not fall back to an
-unsandboxed candidate import when isolation cannot be established.
+candidate dependencies there. Bounded startup defaults to a separate `process_sandbox` worker
+with CPU-only device visibility, private output paths and offline settings. To require mount
+and network namespace isolation, configure `MODEL_PREFLIGHT_ISOLATION=bubblewrap` on a worker
+with `bwrap` and working user namespaces. Keep generated code out of the controller process.
 
 Run the included **synthetic demonstration**, which is not corpus or GPU validation:
 

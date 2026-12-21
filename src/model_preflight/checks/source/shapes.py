@@ -84,6 +84,11 @@ class ShapeError(Exception):
 class Tensor:
     shape: tuple[int, ...]
     floating: bool | None = field(default=None, kw_only=True)
+    strided: bool | None = field(default=None, kw_only=True)
+    requires_grad: bool | None = field(default=None, kw_only=True)
+    leaf: bool | None = field(default=None, kw_only=True)
+    storage_size: int | None = field(default=None, kw_only=True)
+    storage_offset: int | None = field(default=None, kw_only=True)
 
 
 @dataclass
@@ -95,6 +100,38 @@ class IntegerTensor(Tensor):
 @dataclass
 class TensorDtype:
     floating: bool | None
+
+
+@dataclass
+class TensorGrad:
+    """A tensor gradient flag whose Boolean value is not statically resolved."""
+
+
+def dtype_floating(value: Any) -> bool | None:
+    if isinstance(value, TensorDtype):
+        return value.floating
+    if isinstance(value, Symbol):
+        if value.name in {"torch.float16", "torch.half", "torch.float32", "torch.float",
+                          "torch.float64", "torch.double", "torch.bfloat16"}:
+            return True
+        if value.name in {"torch.int8", "torch.int16", "torch.int32", "torch.int64",
+                          "torch.uint8", "torch.long", "torch.int", "torch.bool"}:
+            return False
+    return None
+
+
+def tensor_device(value: Any) -> bool:
+    if value is None:
+        return True
+    if isinstance(value, Device):
+        return (value.type in {"cpu", "cuda", "meta"} and (value.index is None
+                or type(value.index) is int and 0 <= value.index <= 127))
+    if isinstance(value, str):
+        parts = value.split(":")
+        return (parts[0] in {"cpu", "cuda", "meta"} and (len(parts) == 1 or len(parts) == 2
+                and parts[1].isdigit() and len(parts[1]) <= 3 and int(parts[1]) <= 127))
+    return (isinstance(value, tuple) and len(value) == 2 and isinstance(value[0], Tensor)
+            and value[1] == "device")
 
 
 @dataclass
@@ -180,6 +217,9 @@ class Interpreter:
         self.steps = 0
         self.depth = 0
         self.operations = 0
+        self.strided_views = False
+        self.inference_mode_seen = False
+        self.gradient_mutated = False
         self.target_model: Any = None
         self.stop_after_forward = True
         self.target_model_called = False
@@ -465,7 +505,10 @@ class Interpreter:
                     self.environment_mutated = True
                 return
             if isinstance(owner, Tensor):
+                if self.strided_views:
+                    raise Unsupported("tensor mutation after as_strided requires alias analysis")
                 index = self.expr(target.slice, env)
+                self.gradient_mutated = True
                 if isinstance(index, BooleanMask):
                     if not index.shape:
                         raise Unsupported("scalar boolean indexing")
@@ -536,6 +579,9 @@ class Interpreter:
                 if isinstance(previous, Tensor) and isinstance(
                     node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)
                 ):
+                    if self.strided_views:
+                        raise Unsupported(
+                            "tensor mutation after as_strided requires alias analysis")
                     if isinstance(previous, IntegerTensor):
                         previous.valid[0] = False
                     if isinstance(previous, ConstantIndex):
@@ -546,6 +592,7 @@ class Interpreter:
                     if value.shape != previous.shape:
                         raise ShapeError("SHP003", "in-place operation cannot expand tensor shape",
                                          node.lineno)
+                    self.gradient_mutated = True
                     continue
                 if type(previous) not in {int, float}:
                     raise Unsupported("in-place mutation requires value semantics")
@@ -694,6 +741,8 @@ class Interpreter:
                         "torch.no_grad", "torch.enable_grad", "torch.inference_mode",
                     } or call.args or call.keywords:
                         raise Unsupported("context manager")
+                    if function.name == "torch.inference_mode":
+                        self.inference_mode_seen = True
                 returned, result = self.block(node.body, env)
                 if returned:
                     return True, result
@@ -1071,6 +1120,12 @@ class Interpreter:
                     value.valid[0] = False
                 if node.attr == "dtype":
                     return TensorDtype(value.floating)
+                if node.attr == "requires_grad":
+                    if value.strided is not True:
+                        return UnknownValue("tensor gradient flag needs ordinary strided metadata")
+                    return (False if value.floating is False else value.requires_grad
+                            if value.requires_grad is not None and not self.gradient_mutated
+                            else TensorGrad())
                 if node.attr == "shape":
                     return value.shape
                 if node.attr == "ndim":
@@ -1169,7 +1224,9 @@ class Interpreter:
                     value.valid[0] = False
                 if isinstance(value, PermutationIndex):
                     value.valid[0] = False
-                return Tensor(selected_shape, floating=value.floating)
+                return Tensor(selected_shape, floating=value.floating, strided=value.strided,
+                              requires_grad=False if value.requires_grad is False else None,
+                              leaf=True if value.requires_grad is False else None)
             if isinstance(value, Layer) and value.name == "ModuleList":
                 items = self.ordered_items(value)
                 if isinstance(index, slice):
@@ -1287,7 +1344,23 @@ class Interpreter:
                             and isinstance(left, BooleanMask) and isinstance(right, BooleanMask)):
                         return BooleanMask(self.broadcast(left, right, node.lineno).shape,
                                            floating=False)
-                    return self.broadcast(left, right, node.lineno)
+                    binary_result = self.broadcast(left, right, node.lineno)
+                    tensors = [operand for operand in (left, right) if isinstance(operand, Tensor)]
+                    if (not isinstance(node.op, (ast.BitAnd, ast.BitOr))
+                            and all(t.floating is True for t in tensors)):
+                        binary_result.floating = True
+                    if all(t.requires_grad is False for t in tensors):
+                        binary_result.requires_grad = False
+                        binary_result.leaf = True
+                    if (isinstance(node.op, ast.Mult)
+                            and all(t.strided is True and t.floating is True for t in tensors)):
+                        binary_result.strided = True
+                    if (binary_result.strided is True and len(binary_result.shape) == 1
+                            and sum(bool(t.shape) for t in tensors) == 1
+                            and all(len(t.shape) <= 1 for t in tensors)):
+                        binary_result.storage_size = binary_result.shape[0]
+                        binary_result.storage_offset = 0
+                    return binary_result
                 raise Unsupported("tensor binary operation")
             operations = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
                           ast.FloorDiv: operator.floordiv, ast.Div: operator.truediv,
@@ -1368,6 +1441,9 @@ class Interpreter:
 
     def call(self, value: Any, args: list[Any], kw: dict[str, Any], line: int) -> Any:
         self.tick()
+        if (self.strided_views and isinstance(value, Symbol)
+                and value.name.startswith("torch.") and value.name.endswith("_")):
+            raise Unsupported("tensor mutation after as_strided requires alias analysis")
         # Integer index proofs survive only direct range/scalar arithmetic. A call
         # may cast or mutate an alias, so do not retain its concrete index values.
         def forget_indices(item: Any) -> None:
@@ -1788,18 +1864,34 @@ class Interpreter:
                 if (kw.keys() - {"device", "dtype", "requires_grad"}
                         or not 1 <= len(args) <= 3
                         or not all(type(arg) is int for arg in args)
+                        or type(kw.get("requires_grad", False)) is not bool
+                        or not tensor_device(kw.get("device"))
                         or (len(args) == 3 and args[2] == 0)):
                     raise Unsupported("arange arguments")
                 if len(args) >= 2 and (args[1] - args[0]) * (args[2] if len(args) == 3 else 1) < 0:
                     raise Unsupported("arange bounds disagree with step")
                 range_values = range(*args)
                 dtype = kw.get("dtype")
+                if (dtype is not None and dtype_floating(dtype) is None
+                        or isinstance(dtype, Symbol) and dtype.name == "torch.bool"
+                        or kw.get("requires_grad") and dtype_floating(dtype) is not True):
+                    raise Unsupported("arange dtype or gradient flag")
+                storage = ("device" not in kw
+                           and (dtype is None or dtype_floating(dtype) is not None)
+                           and not (isinstance(dtype, Symbol) and dtype.name == "torch.bool")
+                           and (not kw.get("requires_grad") or dtype_floating(dtype) is True))
                 if (len(range_values) <= 10000 and all(abs(arg) <= 10**9 for arg in args)
                         and (dtype is None or isinstance(dtype, Symbol)
                              and dtype.name in {"torch.int64", "torch.long",
                                                 "torch.int32", "torch.int"})):
-                    return ConstantIndex((len(range_values),), tuple(range_values))
-                return Tensor((len(range_values),))
+                    return ConstantIndex((len(range_values),), tuple(range_values), floating=False,
+                                         strided=True, requires_grad=False, leaf=True,
+                                         storage_size=len(range_values) if storage else None,
+                                         storage_offset=0 if storage else None)
+                return Tensor((len(range_values),), floating=dtype_floating(dtype),
+                              strided=True, requires_grad=kw.get("requires_grad", False), leaf=True,
+                              storage_size=len(range_values) if storage else None,
+                              storage_offset=0 if storage else None)
             if name == "torch.linspace":
                 steps = kw.get("steps", args[2] if len(args) > 2 else None)
                 if type(steps) is not int or not 0 <= steps <= 10**9:
@@ -1850,9 +1942,17 @@ class Interpreter:
                     raise Unsupported("cumulative reduction arguments")
                 return args[0] if name == "torch.cumsum" else Reduction(args[0])
             if name == "torch.tensor":
+                if (len(args) != 1 or kw.keys() - {"dtype", "device", "requires_grad"}
+                        or type(kw.get("requires_grad", False)) is not bool
+                        or kw.get("dtype") is not None and dtype_floating(kw["dtype"]) is None
+                        or not tensor_device(kw.get("device"))):
+                    raise Unsupported("tensor literal arguments")
+                scalar_types: set[type[Any]] = set()
+
                 def literal_shape(data: Any) -> tuple[int, ...]:
                     self.tick()
                     if isinstance(data, (int, float)):
+                        scalar_types.add(type(data))
                         return ()
                     if not isinstance(data, (list, tuple)):
                         raise Unsupported("tensor literal")
@@ -1871,15 +1971,35 @@ class Interpreter:
                         literal_values = [item for sequence in literal_values for item in sequence]
                     if all(type(item) is int and abs(item) <= 10**9 for item in literal_values):
                         return IntegerTensor(literal_dims, tuple(literal_values), floating=False)
-                return Tensor(literal_dims)
-            if name == "torch.nn.Parameter" and isinstance(args[0], Tensor):
-                return args[0]
+                floating = (dtype_floating(dtype) if dtype is not None
+                            else not scalar_types or float in scalar_types)
+                if kw.get("requires_grad") and floating is False:
+                    raise Unsupported("integer tensor cannot require gradients")
+                storage = "device" not in kw and (dtype is None or floating is not None)
+                return Tensor(literal_dims, floating=floating,
+                              strided=True,
+                              requires_grad=kw.get("requires_grad", False)
+                              if floating is not None else None,
+                              leaf=True if floating is not None else None,
+                              storage_size=math.prod(literal_dims) if storage else None,
+                              storage_offset=0 if storage else None)
+            if name == "torch.nn.Parameter":
+                grad = kw.get("requires_grad", args[1] if len(args) > 1 else True)
+                if (not 1 <= len(args) <= 2 or not isinstance(args[0], Tensor)
+                        or kw.keys() - {"requires_grad"} or len(args) == 2 and kw
+                        or type(grad) is not bool or grad and args[0].floating is False):
+                    raise Unsupported("Parameter arguments or gradient dtype")
+                return Tensor(args[0].shape, floating=args[0].floating, strided=args[0].strided,
+                              requires_grad=grad, leaf=True if args[0].strided is True else None,
+                              storage_size=args[0].storage_size,
+                              storage_offset=args[0].storage_offset)
             if name == "torch.randint":
                 dims = kw.get("size", args[-1] if args else None)
                 if isinstance(dims, (tuple, list)) and all(isinstance(d, int) for d in dims):
                     return Tensor(tuple(dims))
             if name in {"torch.zeros", "torch.ones", "torch.empty", "torch.randn", "torch.rand",
                         "torch.full"}:
+                factory_args = args
                 if name == "torch.full":
                     args = [kw.get("size", args[0] if args else None)]
                 elif not args and "size" in kw:
@@ -1888,18 +2008,17 @@ class Interpreter:
                     else tuple(args)
                 if not all(isinstance(d, int) and 0 <= d <= 10**9 for d in dims):
                     raise Unsupported("tensor factory dimensions")
-                dtype = kw.get("dtype")
-                floating = None
-                if isinstance(dtype, Symbol) and dtype.name in {
-                    "torch.float16", "torch.half", "torch.float32", "torch.float",
-                    "torch.float64", "torch.double", "torch.bfloat16",
-                    "torch.int8", "torch.int16", "torch.int32", "torch.int64",
-                    "torch.uint8", "torch.long", "torch.int", "torch.bool",
-                }:
-                    floating = dtype.name in {"torch.float16", "torch.half", "torch.float32",
-                                               "torch.float", "torch.float64", "torch.double",
-                                               "torch.bfloat16"}
-                return Tensor(dims, floating=floating)
+                floating = dtype_floating(kw.get("dtype"))
+                storage = (name != "torch.full" and not kw.keys() - {"size", "dtype"}
+                           and (bool(factory_args) or "size" in kw)
+                           and not (factory_args and "size" in kw)
+                           and all(type(d) is int for d in dims)
+                           and (kw.get("dtype") is None or floating is not None)
+                           and (name not in {"torch.randn", "torch.rand"} or floating is not False))
+                return Tensor(dims, floating=floating,
+                              strided=True if storage else None,
+                              storage_size=math.prod(dims) if storage else None,
+                              storage_offset=0 if storage else None)
             if name == "torch.nn.init.constant_":
                 if (len(args) != 2 or kw or not isinstance(args[0], Tensor)
                         or type(args[1]) not in {int, float} or not -1e100 <= args[1] <= 1e100):
@@ -2075,12 +2194,51 @@ class Interpreter:
                 if any(s < 0 for s in shape):
                     raise ShapeError("SHP004", "padding produces negative dimension", line)
                 return Tensor(tuple(shape))
+            if name in {"torch.as_strided", "torch.log_softmax"}:
+                if not args or not isinstance(args[0], Tensor):
+                    raise Unsupported(f"{name} requires a tensor input")
+                return self.tensor_method(args[0], name.removeprefix("torch."), args[1:], kw, line)
+            if name == "torch.nn.functional.log_softmax":
+                names = ["input", "dim", "_stacklevel", "dtype"]
+                if (len(args) > len(names) or kw.keys() - set(names)
+                        or set(names[:len(args)]) & kw.keys()):
+                    raise Unsupported("log_softmax arguments")
+                options = dict(zip(names, args, strict=False)) | kw
+                tensor = options.pop("input", None)
+                if not isinstance(tensor, Tensor) or type(options.pop("_stacklevel", 3)) is not int:
+                    raise Unsupported("log_softmax arguments")
+                return self.tensor_method(tensor, "log_softmax", [], options, line)
+            if name == "torch.nn.functional.layer_norm":
+                names = ["input", "normalized_shape", "weight", "bias", "eps"]
+                if (len(args) > len(names) or kw.keys() - set(names)
+                        or set(names[:len(args)]) & kw.keys()):
+                    raise Unsupported("layer_norm arguments")
+                options = dict(zip(names, args, strict=False)) | kw
+                tensor, normalized = options.get("input"), options.get("normalized_shape")
+                eps = options.get("eps", 1e-5)
+                if (not isinstance(tensor, Tensor) or tensor.floating is not True
+                        or not isinstance(normalized, (tuple, list)) or not normalized
+                        or len(normalized) > 32
+                        or any(type(d) is not int or not 0 <= d <= 10**9 for d in normalized)
+                        or type(eps) not in {int, float} or not math.isfinite(eps)):
+                    raise Unsupported("layer_norm input or options")
+                if (len(normalized) > len(tensor.shape)
+                        or tensor.shape[-len(normalized):] != tuple(normalized)):
+                    raise ShapeError("SHP003", "layer_norm normalized shape does not match input",
+                                     line)
+                if options.get("weight") is not None or options.get("bias") is not None:
+                    raise Unsupported("layer_norm affine dtype requires further analysis")
+                return Tensor(tensor.shape, floating=True)
             if name in {"torch.nan_to_num", "torch.relu", "torch.sigmoid", "torch.softmax",
                         "torch.abs", "torch.square", "torch.round", "torch.sqrt", "torch.exp",
                         "torch.log", "torch.tanh", "torch.clamp",
                         "torch.nn.functional.relu",
                         "torch.nn.functional.gelu", "torch.nn.functional.silu",
                         "torch.nn.functional.softmax", "torch.nn.functional.softplus"}:
+                if (self.strided_views and name in {"torch.nn.functional.relu",
+                                                    "torch.nn.functional.silu"}
+                        and kw.get("inplace", args[1] if len(args) > 1 else False) is not False):
+                    raise Unsupported("tensor mutation after as_strided requires alias analysis")
                 return args[0]
         label = value.name if isinstance(value, Symbol) else (
             f"{type(value[0]).__name__}.{value[1]}" if isinstance(value, tuple)
@@ -2292,6 +2450,20 @@ class Interpreter:
                       kw: dict[str, Any], line: int) -> Any:
         shape = value.shape
         self.operations += 1
+        if self.strided_views and method.endswith("_") and method != "requires_grad_":
+            raise Unsupported("tensor mutation after as_strided requires alias analysis")
+        if method == "requires_grad_":
+            grad = kw.get("requires_grad", args[0] if args else True)
+            if (len(args) > 1 or kw.keys() - {"requires_grad"} or args and kw
+                    or type(grad) is not bool and not isinstance(grad, TensorGrad)
+                    or value.leaf is not True or self.inference_mode_seen or self.gradient_mutated
+                    or value.floating is None
+                    or value.floating is not True and grad is not False):
+                raise Unsupported(
+                    "requires_grad_ needs a proven leaf and a compatible Boolean flag")
+            value.requires_grad = grad if type(grad) is bool else None
+            self.gradient_mutated = True
+            return value
         if method in {"prod", "item"} and isinstance(value, IntegerTensor):
             if args or kw or not value.valid[0]:
                 raise Unsupported("integer tensor reduction requires unchanged literal values")
@@ -2317,6 +2489,7 @@ class Interpreter:
         if method == "copy_" and len(args) == 1 and not kw and isinstance(args[0], Tensor):
             if self.broadcast(value, args[0], line).shape != shape:
                 raise ShapeError("SHP003", "copy source cannot broadcast to destination", line)
+            self.gradient_mutated = True
             return value
         if method == "norm":
             dim, keep = kw.get("dim"), kw.get("keepdim", False)
@@ -2394,14 +2567,94 @@ class Interpreter:
         if method == "t" and not args and not kw:
             if len(shape) > 2:
                 raise ShapeError("SHP003", "t expects a tensor of rank at most two", line)
-            return Tensor(tuple(reversed(shape)))
+            return Tensor(tuple(reversed(shape)), floating=value.floating,
+                          strided=value.strided,
+                          requires_grad=False if value.requires_grad is False else None,
+                          leaf=True if value.requires_grad is False else None,
+                          storage_size=value.storage_size, storage_offset=value.storage_offset)
         if method in {"float", "half", "long", "int", "bool", "double", "bfloat16"}:
             if args or kw.keys() - {"memory_format"}:
                 raise Unsupported("tensor dtype conversion arguments")
             return Tensor(shape, floating=method in {"float", "half", "double", "bfloat16"})
+        if method in {"sin", "sqrt"}:
+            if args or kw:
+                raise Unsupported(f"{method} arguments")
+            if value.floating is not True:
+                raise Unsupported(f"{method} requires known floating dtype")
+            return Tensor(shape, floating=True)
         if method == "to":
-            # An arbitrary conversion may change dtype; never keep stale metadata.
-            return Tensor(shape)
+            names = (["dtype", "non_blocking", "copy"] if args and isinstance(
+                args[0], (Symbol, TensorDtype)) else ["device", "dtype", "non_blocking", "copy"])
+            if (len(args) > len(names) or kw.keys() - {*names, "memory_format"}
+                    or set(names[:len(args)]) & kw.keys()):
+                raise Unsupported("to arguments")
+            options = dict(zip(names, args, strict=False)) | kw
+            if any(type(options.get(name, False)) is not bool for name in ["non_blocking", "copy"]):
+                raise Unsupported("to conversion flags")
+            memory_format = options.get("memory_format")
+            if memory_format is not None and (
+                    not isinstance(memory_format, Symbol) or memory_format.name not in {
+                        "torch.preserve_format", "torch.contiguous_format"}):
+                raise Unsupported("to memory format")
+            device = options.get("device")
+            if device is not None and not (
+                    isinstance(device, Device) and device.type in {"cpu", "cuda", "meta"}
+                    and (device.index is None or type(device.index) is int
+                         and 0 <= device.index <= 127)) and not (
+                    isinstance(device, str) and device.split(":")[0] in {"cpu", "cuda", "meta"}
+                    and (len(device.split(":")) == 1 or len(device.split(":")) == 2
+                         and device.split(":")[1].isdigit()
+                         and len(device.split(":")[1]) <= 3
+                         and int(device.split(":")[1]) <= 127)):
+                raise Unsupported("to device")
+            dtype = options.get("dtype")
+            if dtype is not None and dtype_floating(dtype) is None:
+                raise Unsupported("to dtype")
+            storage = (value.strided is True and len(shape) == 1
+                       and value.storage_offset == 0 and value.storage_size == shape[0]
+                       and (dtype is None or dtype_floating(dtype) is not None))
+            floating = dtype_floating(dtype) if dtype is not None else value.floating
+            no_grad = value.requires_grad is False
+            return Tensor(shape, floating=floating, strided=value.strided,
+                          requires_grad=False if no_grad else None, leaf=True if no_grad else None,
+                          storage_size=shape[0] if storage else None,
+                          storage_offset=0 if storage else None)
+        if method == "log_softmax":
+            names = ["dim", "dtype"]
+            if (len(args) > len(names) or kw.keys() - set(names)
+                    or set(names[:len(args)]) & kw.keys()):
+                raise Unsupported("log_softmax arguments")
+            options = dict(zip(names, args, strict=False)) | kw
+            dim = options.get("dim")
+            floating = (dtype_floating(options["dtype"]) if options.get("dtype") is not None
+                        else value.floating)
+            if type(dim) is not int or floating is not True:
+                raise Unsupported("log_softmax dimension or dtype")
+            if not -max(1, len(shape)) <= dim < max(1, len(shape)):
+                raise ShapeError("SHP001", "log_softmax axis outside tensor rank", line)
+            return Tensor(shape, floating=True)
+        if method == "as_strided":
+            names = ["size", "stride", "storage_offset"]
+            if (len(args) > len(names) or kw.keys() - set(names)
+                    or set(names[:len(args)]) & kw.keys()):
+                raise Unsupported("as_strided arguments")
+            options = dict(zip(names, args, strict=False)) | kw
+            size, stride = options.get("size"), options.get("stride")
+            offset = options.get("storage_offset")
+            offset = value.storage_offset if offset is None else offset
+            if (not isinstance(size, (tuple, list)) or not isinstance(stride, (tuple, list))
+                    or len(size) != len(stride) or len(size) > 32
+                    or any(type(d) is not int or not 0 <= d <= 10**9 for d in [*size, *stride])
+                    or type(offset) is not int or not 0 <= offset <= 10**18):
+                raise Unsupported("as_strided size, stride or offset")
+            if value.storage_size is None:
+                raise Unsupported("as_strided requires known storage bounds")
+            if all(size) and offset + sum((d - 1) * s for d, s in zip(size, stride, strict=True)) \
+                    >= value.storage_size:
+                raise ShapeError("SHP004", "as_strided view exceeds tensor storage", line)
+            self.strided_views = True
+            return Tensor(tuple(size), floating=value.floating, strided=True,
+                          storage_size=value.storage_size, storage_offset=offset)
         if method in {"cuda", "cpu", "contiguous", "clone", "detach",
                       "clamp", "clamp_min", "clamp_max", "relu", "sigmoid", "abs", "square",
                       "logical_not"}:
@@ -2422,6 +2675,8 @@ class Interpreter:
             dims = (dim,) if isinstance(dim, int) else dim
             if dims is None or dims == () or dims == []:
                 dims = tuple(range(len(shape)))
+            if not isinstance(dims, (tuple, list)) or any(type(d) is not int for d in dims):
+                raise Unsupported("reduction dimensions")
             if not all(-len(shape) <= d < len(shape) for d in dims):
                 raise ShapeError("SHP001", "reduction axis outside tensor rank", line)
             dims = tuple(d % len(shape) for d in dims)
@@ -2429,8 +2684,17 @@ class Interpreter:
                 raise ShapeError("SHP001", "reduction dimensions must be unique", line)
             keep_index = 2 if method == "std" else 1
             keep = kw.get("keepdim", args[keep_index] if len(args) > keep_index else False)
+            floating = None
+            if (method in {"mean", "sum", "amax", "amin"}
+                    and len(args) <= 2 and not kw.keys() - {"dim", "keepdim", "dtype"}
+                    and not set(["dim", "keepdim"][:len(args)]) & kw.keys()
+                    and type(keep) is bool
+                    and ("dtype" not in kw or method in {"mean", "sum"})):
+                floating = (dtype_floating(kw["dtype"]) if kw.get("dtype") is not None
+                            else True if value.floating is True else None)
+                floating = True if floating is True else None
             result = Tensor(tuple(1 if i in dims else size for i, size in enumerate(shape)
-                                  if keep or i not in dims))
+                                  if keep or i not in dims), floating=floating)
             if method in {"max", "min", "median"} and (args or "dim" in kw):
                 return Reduction(result)
             return result
@@ -2466,18 +2730,32 @@ class Interpreter:
                 dims = tuple(count // known if d == -1 else d for d in dims)
             elif known != count:
                 raise ShapeError("SHP004", f"cannot reshape {shape} to {dims}", line)
-            return Tensor(dims, floating=value.floating)
+            return Tensor(dims, floating=value.floating, strided=value.strided,
+                          requires_grad=False if value.requires_grad is False else None,
+                          leaf=True if value.requires_grad is False else None)
         if method == "permute":
             dims = tuple(args[0]) if len(args) == 1 and isinstance(args[0], (tuple, list)) \
                 else tuple(args)
-            if len(dims) != len(shape) or sorted(d % len(shape) for d in dims) != \
-                    list(range(len(shape))):
+            if (kw or any(type(d) is not int or not -len(shape) <= d < len(shape) for d in dims)
+                    or len(dims) != len(shape) or sorted(d % len(shape) for d in dims) !=
+                    list(range(len(shape)))):
                 raise Unsupported("permute axes")
-            return Tensor(tuple(shape[d] for d in dims))
+            return Tensor(tuple(shape[d] for d in dims), floating=value.floating,
+                          strided=value.strided,
+                          requires_grad=False if value.requires_grad is False else None,
+                          leaf=True if value.requires_grad is False else None,
+                          storage_size=value.storage_size, storage_offset=value.storage_offset)
         if method == "transpose":
+            if (len(args) != 2 or kw
+                    or any(type(d) is not int or not -len(shape) <= d < len(shape) for d in args)):
+                raise Unsupported("transpose axes")
             dims = list(shape)
             dims[args[0]], dims[args[1]] = dims[args[1]], dims[args[0]]
-            return Tensor(tuple(dims))
+            return Tensor(tuple(dims), floating=value.floating,
+                          strided=value.strided,
+                          requires_grad=False if value.requires_grad is False else None,
+                          leaf=True if value.requires_grad is False else None,
+                          storage_size=value.storage_size, storage_offset=value.storage_offset)
         if method == "repeat":
             repeats = tuple(args[0]) if len(args) == 1 and isinstance(args[0], (list, tuple)) \
                 else tuple(args)
@@ -2713,6 +2991,10 @@ class Interpreter:
             return value
         if name in {"ReLU", "GELU", "SiLU", "Dropout", "Dropout2d", "Identity", "Sigmoid",
                     "Tanh", "GroupNorm", "BatchNorm1d", "BatchNorm2d", "BatchNorm3d"}:
+            if (self.strided_views and name in {"ReLU", "SiLU", "Dropout", "Dropout2d"}
+                    and parameter("inplace", 1 if name.startswith("Dropout") else 0,
+                                  False) is not False):
+                raise Unsupported("tensor mutation after as_strided requires alias analysis")
             return value
         if name == "Flatten":
             result = self.tensor_method(value, "flatten", args or [1], kw, line)
@@ -3452,7 +3734,8 @@ def _analyze_submission_shapes_once(trees: dict[Path, ast.Module],
             dtype = spec["dtype"]
             floating = (dtype.startswith(("float", "bfloat")) if dtype.startswith(
                 ("float", "bfloat", "int", "uint", "bool")) else None)
-            return Tensor(dimensions, floating=floating)
+            return Tensor(dimensions, floating=floating,
+                          strided=True if spec.get("tensor_layout") == "strided" else None)
 
         features = {name: tensor(spec)
                     for name, spec in submission["inputs"]["features"].items()}

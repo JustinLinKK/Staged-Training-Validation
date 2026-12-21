@@ -41,6 +41,8 @@ def _version(value: Any) -> tuple[int, ...] | None:
 def gpu_model_key(name: str) -> str:
     name = re.sub(r"^(?:(?:nvidia|tesla|geforce)\s+)+", "", name.strip().lower())
     name = re.sub(r"[\s_-]+", "", name)
+    if name in {"orin(nvgpu)", "jetsonorin", "jetsonagxorin", "jetsonorinnx", "jetsonorinnano"}:
+        return "orin"
     return re.sub(r"(?:16|24|32|40|48|80|180)gb$", "", name)
 
 
@@ -101,6 +103,39 @@ def _feature_checks(
     name = feature.get("name")
     backend = feature.get("backend")
     operation = feature.get("operation")
+    if backend == "triton":
+        triton_rules = rules["triton"]
+        rule = {"id": "triton", "source": rules["sources"]["triton"]}
+        actual = _version(software.get("triton"))
+        if actual not in [_version(value) for value in triton_rules["verified_versions"]]:
+            return [_diagnostic(
+                "GPU103", "Triton version is outside the verified support matrix.",
+                actual=software.get("triton"), feature=feature, rule=rule,
+            )]
+        constraints = triton_rules["features"].get(name)
+        if constraints is None:
+            return [_diagnostic(
+                "GPU103", "No verified Triton rule for the selected operation.",
+                feature=feature, rule=rule,
+            )]
+        if cc is None:
+            return []
+        minimum = _compute_capability(constraints.get("minimum_compute_capability"))
+        if minimum is not None and cc < minimum:
+            return [_diagnostic(
+                "GPU104", "Selected Triton operation is unsupported on this GPU.",
+                confirmed=True, compute_capability=list(cc), feature=feature, rule=rule,
+            )]
+        if f"{cc[0]}.{cc[1]}" not in rules["architectures"]:
+            return [_diagnostic(
+                "GPU103", "Target architecture is outside the verified Triton matrix.",
+                feature=feature, compute_capability=list(cc), rule=rule,
+            )]
+        if name == "jit" and _version(software.get("ptxas")) is None:
+            return [_diagnostic(
+                "GPU101", "Selected Triton PTXAS version is unknown.", feature=feature, rule=rule,
+            )]
+        return []
     if backend != "transformer_engine" or operation not in {"training", "inference", "forward"}:
         return [_diagnostic(
             "GPU103", "No verified rule for the selected backend and operation.", feature=feature,

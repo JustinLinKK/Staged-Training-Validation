@@ -6,7 +6,6 @@ import atexit
 import hashlib
 import json
 import os
-import signal
 import subprocess
 import sys
 import tempfile
@@ -22,6 +21,7 @@ from uuid import uuid4
 from model_preflight.core.exceptions import ManifestError
 from model_preflight.core.results import PreflightReport, StageResult
 from model_preflight.engine.startup_policy import inconclusive_admission
+from model_preflight.execution.timeout import kill_process_tree
 from model_preflight.manifest.loader import load_manifest
 from model_preflight.reporting.json_report import validate_report
 
@@ -82,7 +82,7 @@ class PreflightSubmission:
         return self.completion.result() if self.completion.done() else self.initial
 
     def cancel(self, reason: str = "execution_finished") -> bool:
-        """Stop this check and its owned process group after execution terminates."""
+        """Stop this check and its owned process tree after execution terminates."""
         return self._request.cancel(reason)
 
 
@@ -178,7 +178,7 @@ class _Request:
     def _stop(self) -> None:
         if self.process is not None and self.process.poll() is None:
             with suppress(ProcessLookupError):
-                os.killpg(self.process.pid, signal.SIGKILL)
+                kill_process_tree(self.process.pid)
 
     def cancel(self, reason: str) -> bool:
         with self.lock:

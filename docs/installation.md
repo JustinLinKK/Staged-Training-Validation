@@ -2,7 +2,7 @@
 
 Install this repository, not the unrelated public PyPI package named `model-preflight`.
 Use Python 3.10+ on Linux or WSL2. The package imports as `model_preflight` and installs the
-`model-preflight` command. Candidate startup requires bubblewrap and working user namespaces.
+`model-preflight` command. Candidate startup uses a separate CPU worker by default.
 Install candidate libraries and stage real resources in the intended execution environment.
 
 ```bash
@@ -25,8 +25,9 @@ python -m pip install .
 
 The checker never downloads candidate dependencies or substitutes datasets during a check.
 Install optional candidate dependencies in the interpreter that executes the shared hooks.
-On Debian/Ubuntu, bubblewrap is provided by the `bubblewrap` system package. Containers must
-permit the required namespace setup; failed isolation is a blocked check, not a reason to bypass it.
+For explicit Triton operators install `python -m pip install -e '.[triton]'` on the worker.
+To require namespace isolation, set `MODEL_PREFLIGHT_ISOLATION=bubblewrap`, install the
+`bubblewrap` package and enable user namespaces. Failed isolation blocks the check.
 
 ## Verify the current worker
 

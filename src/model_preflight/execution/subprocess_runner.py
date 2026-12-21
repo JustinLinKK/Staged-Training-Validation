@@ -265,6 +265,9 @@ class SubprocessRunner:
                 environment["MLEVOLVE_INPUT_DIR"] = str(fixture_root)
             worker_cwd = temp_dir
             if request.stage == "startup":
+                operators = request.manifest.get("resolved_submission", {}).get("operators", {})
+                if any(item.get("backend") == "triton" for item in operators.values()):
+                    environment.update(TRITON_INTERPRET="1", TRITON_DEBUG="1")
                 try:
                     command, worker_cwd = _startup_command(request, temp_dir, environment)
                 except (KeyError, OSError, ValueError) as exc:

@@ -6,6 +6,10 @@ These guides describe the current contract-based checker. Start with the
 | Goal | Guide |
 | --- | --- |
 | Install the current checker | [Installation](installation.md) |
+| Check standalone Triton or mixed PyTorch/Triton code | [Triton support](triton.md) |
+| Review contract fixes on the merged checker | [26 paired Triton cases](evaluation/triton-contracts-20261220.md) |
+| Review the 500-case CPU evaluation on revision 70 | [Triton repair campaign](evaluation/triton500-20261220.md) |
+| Review earlier Triton controls and Jetson validation | [Jetson evaluation](evaluation/triton-jetson-20261219.md) |
 | Integrate generation, provisional admission and cancellation | [Agent integration](agent-integration.md) |
 | Declare shared hooks, resources and target requirements | [Manifest and submission contract](manifest.md) |
 | Understand the execution stages and trust boundaries | [Architecture](architecture.md) |

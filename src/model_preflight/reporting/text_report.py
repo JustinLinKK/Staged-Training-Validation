@@ -36,8 +36,11 @@ def render_text(report: PreflightReport) -> str:
                           'cuda_execution', {}).get('status', 'NOT_RUN')),
                       "  Stage passes remain valid within their recorded scenarios and scope."])
         for operator in startup.get("operator_substitutions", []):
+            execution = ("Triton CPU interpreter + reference comparison"
+                         if operator.get("execution") == "TRITON_CPU_INTERPRETER"
+                         else "CPU reference")
             lines.append(f"  Operator {operator['name']}: {operator['implementation']} -> "
-                         f"{operator['cpu_reference']} (CPU reference; "
+                         f"{operator['cpu_reference']} ({execution}; "
                          "CUDA equivalence NOT_ESTABLISHED)")
         for risk in report.coverage.get("remaining_risks", []):
             if isinstance(risk, dict):

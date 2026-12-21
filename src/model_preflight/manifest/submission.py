@@ -154,11 +154,63 @@ def validate_submission(
         issues.append(SubmissionIssue("SUB001", "classification labels require num_classes",
                                       "submission.inputs.target.num_classes"))
     operators = declared.get("operators", {})
-    if operators and declared["kind"] != "pytorch":
-        issues.append(SubmissionIssue("SUB001", "operator references require kind=pytorch",
+    if operators and declared["kind"] not in {"pytorch", "triton"}:
+        issues.append(SubmissionIssue("SUB001", "operators require kind=pytorch or triton",
                                       "submission.operators"))
+    triton_operators = {name: operator for name, operator in operators.items()
+                       if operator.get("backend") == "triton"}
+    if declared["kind"] == "triton":
+        if len(triton_operators) != len(operators):
+            issues.append(SubmissionIssue("SUB001", "standalone Triton requires Triton operators",
+                                          "submission.operators"))
+        if declared.get("workflow") or declared["settings"].get("cpu_execute_full_workflow"):
+            issues.append(SubmissionIssue("SUB001", "Triton uses bounded kernel execution",
+                                          "submission.workflow"))
+    if triton_operators:
+        if not declared["settings"]["device"].startswith("cuda"):
+            issues.append(SubmissionIssue("SUB001", "Triton requires an intended CUDA target",
+                                          "submission.settings.device"))
+        dependencies = {item["name"].lower().replace("_", "-")
+                        for item in declared["dependencies"] if item.get("required", True)}
+        for dependency in ("torch", "triton", "numpy"):
+            if dependency not in dependencies:
+                issues.append(SubmissionIssue(
+                    "SUB001", f"Triton requires a pinned {dependency} dependency",
+                    "submission.dependencies"))
+        for name, operator in triton_operators.items():
+            configuration = operator["triton"]
+            if not set(configuration.get("configurations", {})).issubset(configuration["kernels"]):
+                issues.append(SubmissionIssue(
+                    "SUB001", "Triton configurations must identify declared kernels",
+                    f"submission.operators.{name}.triton.configurations"))
     for name, operator in operators.items():
         count = len(operator["inputs"])
+        for index, constraint in enumerate(operator["inputs"]):
+            layout = constraint.get("layout")
+            if layout is None:
+                continue
+            location = f"submission.operators.{name}.inputs.{index}.layout"
+            shape = constraint["shape"]
+            if None in shape or len(layout["stride"]) != len(shape):
+                issues.append(SubmissionIssue(
+                    "SUB001", "operator layout needs an exact shape and one stride per dimension",
+                    location))
+            else:
+                extent = (0 if 0 in shape else 1 + sum(
+                    (size - 1) * stride for size, stride in zip(
+                        shape, layout["stride"], strict=True)))
+                if layout["storage_offset"] + extent > layout["storage_size"]:
+                    issues.append(SubmissionIssue(
+                        "SUB001", "operator layout exceeds its declared storage size", location))
+            if "alias_of" in layout:
+                alias = layout["alias_of"]
+                previous = operator["inputs"][alias] if alias < index else {}
+                if (previous.get("dtype") != constraint["dtype"]
+                        or previous.get("layout", {}).get("storage_size") != (
+                            layout["storage_size"])):
+                    issues.append(SubmissionIssue(
+                        "SUB001", "operator alias must reference an earlier layout with the same "
+                        "dtype and storage size", location + ".alias_of"))
         if any(index >= count for index in operator["gradient_inputs"]):
             issues.append(SubmissionIssue("SUB001", "operator gradient index is out of range",
                                           f"submission.operators.{name}.gradient_inputs"))
@@ -244,6 +296,8 @@ def validate_submission(
     callable_files = {}
     operator_references = [operator[key] for operator in operators.values()
                            for key in ("implementation", "cpu_reference")]
+    operator_references += [reference for operator in triton_operators.values()
+                            for reference in operator["triton"]["kernels"]]
     for reference in [declared["entrypoint"], *declared["pipeline"].values(), *operator_references]:
         module = reference.split(":", 1)[0].replace(".", "/")
         choices = [code_root / (module + ".py"), code_root / module / "__init__.py"]

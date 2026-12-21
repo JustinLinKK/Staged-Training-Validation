@@ -1673,3 +1673,53 @@ def test_declared_bilinear_interpolation_keeps_shape_and_option_boundaries(
     assert result['status'] == status, result
     if output is not None:
         assert result['output_shape'] == output
+
+
+@pytest.mark.parametrize(('expression', 'status', 'reason'), [
+    ('output.float().sin()', 'PASS', None),
+    ('output.half().sin()', 'PASS', None),
+    ('output.double().sin()', 'PASS', None),
+    ('output.bfloat16().sin()', 'PASS', None),
+    ('output.float().sin().reshape(99)', 'FAIL', 'SHP004'),
+    ('output.float().sin(1).reshape(99)', 'UNKNOWN', 'sin arguments'),
+    ('output.float().sin(out=output).reshape(99)', 'UNKNOWN', 'sin arguments'),
+    ('output.long().sin().reshape(99)', 'UNKNOWN', 'known floating dtype'),
+    ('output.to(torch.float32).sin().reshape(99)', 'FAIL', 'SHP004'),
+    ('torch.empty((2, 1), dtype=torch.float8_e4m3fn).sin().reshape(99)',
+     'UNKNOWN', 'known floating dtype'),
+    ('output.float().sin_().reshape(99)', 'UNKNOWN', 'tensor.sin_'),
+    ('output.float().sin().cos().reshape(99)', 'UNKNOWN', 'tensor.cos'),
+    ('torch.sin(output.float()).reshape(99)', 'UNKNOWN', 'call torch.sin'),
+])
+def test_tensor_sin_preserves_only_supported_shape_information(
+    tmp_path, expression, status, reason,
+):
+    source = SOURCE.replace("return model(batch['features']['x'])",
+                            "output = model(batch['features']['x'])\n    return " + expression)
+    manifest, resolved = contract(tmp_path, source)
+    shape = run_static_checks(manifest, resolved_submission=resolved).evidence['source_shapes'][0]
+    assert shape['status'] == status, shape
+    if status == 'PASS':
+        assert shape['output_shape'] == [2, 1]
+    elif status == 'FAIL':
+        assert shape['code'] == reason
+    else:
+        assert reason in shape['reason']
+    assert shape['candidate_imported'] is False
+    assert shape['device_execution'] == 'NOT_RUN'
+
+
+@pytest.mark.parametrize('scalar', [
+    'output.float().sin().sum().item()',
+    'torch.tensor(1).float().sin().item()',
+])
+def test_tensor_sin_does_not_invent_values_for_numeric_control_flow(tmp_path, scalar):
+    source = SOURCE.replace("return model(batch['features']['x'])", f'''
+    output = model(batch['features']['x'])
+    if {scalar} > 0:
+        return output.reshape(99)
+    return output''')
+    manifest, resolved = contract(tmp_path, source)
+    shape = run_static_checks(manifest, resolved_submission=resolved).evidence['source_shapes'][0]
+    assert shape['status'] == 'UNKNOWN', shape
+    assert 'tensor.item' in shape['reason']

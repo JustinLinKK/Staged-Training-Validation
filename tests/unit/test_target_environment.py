@@ -12,6 +12,7 @@ def metadata(monkeypatch):
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     monkeypatch.setattr(target, "_torch_build", lambda: "13.0")
     monkeypatch.setattr(target, "_version", lambda *names: "13.0.1")
+    monkeypatch.setattr(target, "_ptxas_metadata", lambda capability: {})
     monkeypatch.setattr(target.shutil, "which", lambda name: "/bin/nvidia-smi"
                         if name == "nvidia-smi" else None)
     calls = []
@@ -100,3 +101,60 @@ def test_training_verifies_declared_model_without_requiring_observed_uuid(metada
     with pytest.raises(ValueError, match="gpu.name"):
         target.verify_target_environment({"settings": {"device": "cuda"},
                                           "target_environment": intended})
+
+
+def test_jetson_dpkg_runtime_fallback_is_distinct_from_build_toolkit(monkeypatch):
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setattr(target, "_torch_build", lambda: "12.6")
+    monkeypatch.setattr(target, "_version",
+                        lambda *names: "3.6.0" if names == ("triton",) else None)
+    monkeypatch.setattr(target, "_ptxas_metadata", lambda capability: {"ptxas": "13.0.88"})
+    monkeypatch.setattr(target.shutil, "which", lambda name: "/bin/" + name)
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        if command[0].endswith("dpkg-query"):
+            return SimpleNamespace(stdout=(
+                "cuda-cudart-12-6\t12.6.68-1\tii \n"
+                "libcudnn9-cuda-12:arm64\t9.3.0.75-1\tii \n"
+                "libcublas-12-6\t12.6.3.3-1\tii \n"))
+        if command[0].endswith("nvcc"):
+            return SimpleNamespace(stdout="Cuda compilation tools, release 13.0, V13.0.88")
+        return SimpleNamespace(stdout="0, Orin (nvgpu), 8.7, 540.5.0, GPU-orin\n")
+
+    monkeypatch.setattr(target.subprocess, "run", run)
+    before = "torch" in sys.modules
+    result = target.collect_target_environment()
+    assert result["collection"]["status"] == "ok", result
+    assert result["software"]["cuda_runtime"] == "12.6.68"
+    assert result["software"]["cudnn"] == "9.3.0.75"
+    assert result["software"]["cuda_toolkit"] == "13.0"
+    assert result["software"]["triton"] == "3.6.0"
+    assert result["software"]["ptxas"] == "13.0.88"
+    assert ("torch" in sys.modules) is before
+
+
+def test_ambiguous_dpkg_runtime_and_development_packages_do_not_invent_runtime(monkeypatch):
+    monkeypatch.setattr(target.shutil, "which", lambda name: "/bin/dpkg-query")
+    monkeypatch.setattr(target.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(stdout=(
+        "cuda-cudart-12-6\t12.6.68-1\tii \n"
+        "cuda-cudart-12-8\t12.8.90-1\tii \n"
+        "libcudnn9-dev-cuda-12\t9.3.0.75-1\tii \n"
+        "libcudnn9-cuda-12\t9.3.0.75-1\trc \n")))
+    assert target._system_runtime_versions() == {}
+
+
+def test_selected_ptxas_metadata_uses_version_only(monkeypatch):
+    monkeypatch.setenv("TRITON_PTXAS_PATH", "/compiler/ptxas")
+    monkeypatch.setenv("TRITON_PTXAS_BLACKWELL_PATH", "/compiler/ptxas-blackwell")
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        return SimpleNamespace(stdout="Cuda compilation tools, release 13.0, V13.0.88")
+
+    monkeypatch.setattr(target.subprocess, "run", run)
+    assert target._ptxas_metadata("8.7") == {"ptxas_path": "/compiler/ptxas", "ptxas": "13.0.88"}
+    assert target._ptxas_metadata("12.0")["ptxas_path"] == "/compiler/ptxas-blackwell"
+    assert calls == [["/compiler/ptxas", "--version"], ["/compiler/ptxas-blackwell", "--version"]]

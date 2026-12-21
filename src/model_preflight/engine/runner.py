@@ -255,7 +255,7 @@ class PreflightRunner:
         source = next((stage for stage in stages if stage.name == "static_source"), None)
         shapes = source.evidence.get("source_shapes", []) if source else []
         shape_status = (
-            "NOT_APPLICABLE" if self.manifest.candidate.kind == "cpu" else
+            "NOT_APPLICABLE" if self.manifest.candidate.kind in {"cpu", "triton"} else
             "NOT_RUN" if source is None else
             "FAIL" if any(item["status"] == "FAIL" for item in shapes) else
             "PASS" if shapes and all(item["status"] == "PASS" for item in shapes) else "UNKNOWN"
@@ -326,9 +326,11 @@ class PreflightRunner:
             "fixture_hash": self.fixture_hash,
             "manifest": self.manifest.to_dict(),
             "checker_version": __version__,
-            "analysis_revision": 61,
+            "analysis_revision": 71,
             "operator_evidence_hashes": evidence_hashes,
             "torch_version": _distribution_version("torch"),
+            "triton_version": _distribution_version("triton"),
+            "numpy_version": _distribution_version("numpy"),
             "profile": self.profile,
             "stages": sorted(self.only),
             "component_mode": self.component_mode,
@@ -417,7 +419,12 @@ class PreflightRunner:
             if resolved["settings"]["device"].startswith("cuda"):
                 target = resolved.get("target_environment")
                 requirements = resolved.get("requirements")
-                if requirements is not None and resolved["kind"] == "pytorch":
+                inferred = source.evidence.get("triton", {}).get("requirements", {})
+                if inferred:
+                    requirements = dict(requirements or {})
+                    for section, values in inferred.items():
+                        requirements[section] = [*requirements.get(section, []), *values]
+                if requirements is not None and resolved["kind"] in {"pytorch", "triton"}:
                     requirements = {**requirements, "software": [
                         *requirements.get("software", []), {"name": "torch", "phase": "runtime"}]}
                 self._phase("hardware")
@@ -535,6 +542,7 @@ class PreflightRunner:
                       else not cpu_algorithm)
         shapes = source.evidence.get("source_shapes", []) if source else []
         shape_status = (
+            "NOT_APPLICABLE" if self.manifest.candidate.kind == "triton" else
             "FAIL" if any(item["status"] == "FAIL" for item in shapes) else
             "PASS" if shapes and all(item["status"] == "PASS" for item in shapes) else "UNKNOWN"
         )
@@ -585,6 +593,7 @@ class PreflightRunner:
                 "outcome_category": category, "required_checks": expected,
                 "completed_checks": startup.evidence.get("completed_checks", []),
                 "operator_substitutions": startup.evidence.get("operators", []),
+                "triton": startup.evidence.get("triton_interpreter", {}),
                 "sampling": startup.evidence.get("sampling", {}),
                 "sample": startup.evidence.get("sample", {}),
                 "settings_changes": startup.evidence.get("settings_changes", {}),

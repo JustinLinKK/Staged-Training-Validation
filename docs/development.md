@@ -18,14 +18,14 @@ modules into the runtime package or change their import paths as a documentation
 
 ```bash
 python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
-python -m pip install -e '.[dev]'
+python -m pip install -e '.[dev,triton]'
 ruff check .
 mypy src/model_preflight
 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m pytest
 python -m build
 ```
 
-Install bubblewrap and enable the required user namespaces for real startup controls.
+Install bubblewrap and enable the required user namespaces for the bubblewrap controls.
 Do not disable isolation to make a test pass. The existing `environment.yml` is an optional Conda alternative. Optional native Mamba and
 compatibility-image tests report explicit skips when their dependencies are absent.
 
@@ -46,7 +46,7 @@ the repository so an editable checkout cannot conceal missing packaged resources
 ```bash
 python -m venv /tmp/model-preflight-wheel-test
 /tmp/model-preflight-wheel-test/bin/python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
-/tmp/model-preflight-wheel-test/bin/python -m pip install dist/model_preflight-0.3.0-py3-none-any.whl
+/tmp/model-preflight-wheel-test/bin/python -m pip install dist/model_preflight-0.4.0-py3-none-any.whl
 cd /tmp
 /tmp/model-preflight-wheel-test/bin/model-preflight --version
 ```

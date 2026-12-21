@@ -282,3 +282,38 @@ def test_old_driver_with_cuda_compat_needs_deployment_path_evidence(requirement)
     result = run_target_compatibility_checks(environment, requirement)
     assert result.status.value == "INCONCLUSIVE"
     assert all(item.classification == Classification.INCONCLUSIVE for item in result.diagnostics)
+
+
+@pytest.mark.parametrize("name", ["Orin (nvgpu)", "NVIDIA Jetson AGX Orin", "Jetson Orin NX"])
+def test_orin_aliases_resolve_without_local_gpu(name):
+    environment = target("8.7", cuda_runtime="12.6.68", driver="540.5.0")
+    environment["gpu"] = {"name": name}
+    result = run_target_compatibility_checks(environment, {})
+    assert result.status.value == "PASS", result.to_dict()
+    assert result.evidence["target_environment"]["gpu"]["compute_capability"] == "8.7"
+
+
+@pytest.mark.parametrize("cc,name,expected", [
+    ("7.0", "jit", "FAIL"), ("7.5", "jit", "FAIL"), ("8.0", "jit", "PASS"),
+    ("8.7", "jit", "PASS"), ("8.9", "jit", "PASS"), ("12.0", "jit", "PASS"),
+    ("8.7", "fp8e4nv", "FAIL"), ("8.9", "fp8e4nv", "PASS"),
+    ("8.9", "num_ctas_cluster", "FAIL"), ("12.0", "num_ctas_cluster", "PASS"),
+    ("8.9", "nvfp4", "INCONCLUSIVE"), ("12.0", "nvfp4", "INCONCLUSIVE"),
+])
+def test_selected_triton_rules_are_versioned_and_operation_specific(cc, name, expected):
+    requirements = {"features": [{"name": name, "backend": "triton", "operation": "forward"}]}
+    environment = target(cc, triton="3.6.0", ptxas="13.0.88", cudnn="9.3.0.75",
+                         transformer_engine=None)
+    result = run_target_compatibility_checks(environment, requirements)
+    assert result.status.value == expected, result.to_dict()
+    assert result.evidence["gpu_execution"] is False
+
+
+@pytest.mark.parametrize("versions", [
+    {}, {"triton": "3.6.0"}, {"triton": "3.7.0", "ptxas": "13.0.88"},
+])
+def test_missing_or_unverified_triton_build_metadata_is_coverage(versions):
+    requirements = {"features": [{"name": "jit", "backend": "triton", "operation": "forward"}]}
+    result = run_target_compatibility_checks(target("8.7", **versions), requirements)
+    assert result.status.value == "INCONCLUSIVE"
+    assert all(item.classification == Classification.INCONCLUSIVE for item in result.diagnostics)

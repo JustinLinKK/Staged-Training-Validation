@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import signal
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -98,7 +99,7 @@ def controlled_service(tmp_path, monkeypatch):
         process.returncode = -sig
 
     monkeypatch.setattr(speculative.subprocess, "Popen", Process)
-    monkeypatch.setattr(speculative.os, "killpg", kill)
+    monkeypatch.setattr(speculative, "kill_process_tree", lambda pid: kill(pid, signal.SIGKILL))
     service = speculative.PreflightService()
     yield service, manifest, source, processes, started
     requests = tuple(service._requests)

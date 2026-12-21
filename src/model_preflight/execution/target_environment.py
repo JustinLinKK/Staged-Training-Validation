@@ -47,6 +47,66 @@ def _torch_build() -> str | None:
     raise ValueError("torch build CUDA version is not a literal in torch/version.py")
 
 
+def _system_runtime_versions() -> dict[str, str]:
+    executable = shutil.which("dpkg-query")
+    if executable is None:
+        return {}
+    try:
+        output = subprocess.run(
+            [executable, "-W", "-f=${binary:Package}\t${Version}\t${db:Status-Abbrev}\n",
+             "cuda-cudart-*", "libcudnn*", "libcublas-*"],
+            check=False, capture_output=True, text=True, timeout=10,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    observed: dict[str, set[str]] = {}
+    for row in output.splitlines():
+        columns = row.split("\t")
+        if len(columns) != 3 or not columns[2].startswith("ii"):
+            continue
+        name, version, _ = columns
+        name = name.split(":", 1)[0]
+        if re.fullmatch(r"cuda-cudart-\d+-\d+", name):
+            key = "cuda_runtime"
+        elif re.fullmatch(r"libcudnn\d+(?:-cuda-\d+)?", name):
+            key = "cudnn"
+        elif re.fullmatch(r"libcublas-\d+-\d+", name):
+            key = "cublaslt"
+        else:
+            continue
+        version = version.split(":")[-1].split("-", 1)[0]
+        if re.fullmatch(r"\d+(?:\.\d+)+", version):
+            observed.setdefault(key, set()).add(version)
+    # Co-installed versions do not identify which shared library will be loaded.
+    return {key: next(iter(versions)) for key, versions in observed.items()
+            if len(versions) == 1}
+
+
+def _ptxas_metadata(capability: str) -> dict[str, str]:
+    blackwell = bool(re.fullmatch(r"\d+\.\d+", capability)
+                     and int(capability.split(".")[0]) >= 10)
+    variable = "TRITON_PTXAS_BLACKWELL_PATH" if blackwell else "TRITON_PTXAS_PATH"
+    executable = os.environ.get(variable)
+    if not executable:
+        try:
+            distribution = importlib.metadata.distribution("triton")
+            filename = "ptxas-blackwell" if blackwell else "ptxas"
+            bundled = Path(str(distribution.locate_file("triton/backends/nvidia/bin/" + filename)))
+            if bundled.is_file():
+                executable = str(bundled)
+        except importlib.metadata.PackageNotFoundError:
+            pass
+    if not executable:
+        return {}
+    try:
+        output = subprocess.run([executable, "--version"], check=True, capture_output=True,
+                                text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {"ptxas_path": executable}
+    match = re.search(r"\bV(\d+(?:\.\d+)+)", output)
+    return {"ptxas_path": executable, **({"ptxas": match.group(1)} if match else {})}
+
+
 def collect_target_environment(device: str = "cuda") -> dict[str, Any]:
     """Observe this execution worker, not a guessed remote GPU profile.
 
@@ -73,7 +133,12 @@ def collect_target_environment(device: str = "cuda") -> dict[str, Any]:
             "cublaslt": _version("nvidia-cublas-" + suffix, "nvidia-cublas"),
             "cudnn": _version("nvidia-cudnn-" + suffix, "nvidia-cudnn"),
             "transformer_engine": _version("transformer-engine"),
+            "triton": _version("triton"),
         }
+        if any(result["software"][key] is None for key in ("cuda_runtime", "cudnn", "cublaslt")):
+            for key, value in _system_runtime_versions().items():
+                if result["software"][key] is None:
+                    result["software"][key] = value
         executable = shutil.which("nvidia-smi")
         if executable is None and Path("/usr/lib/wsl/lib/nvidia-smi").is_file():
             executable = "/usr/lib/wsl/lib/nvidia-smi"
@@ -112,6 +177,8 @@ def collect_target_environment(device: str = "cuda") -> dict[str, Any]:
         if re.fullmatch(r"\d+\.\d+", capability):
             result["gpu"]["compute_capability"] = capability
         result["software"]["driver"] = driver
+        if result["software"]["triton"] is not None:
+            result["software"].update(_ptxas_metadata(capability))
         compiler = shutil.which("nvcc")
         if compiler:
             output = subprocess.run([compiler, "--version"], check=True, capture_output=True,

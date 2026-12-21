@@ -19,7 +19,10 @@ from model_preflight.core.enums import Classification, Severity, StageName
 def load_code_quality_database() -> dict[str, Any]:
     """Load the bundled merged code-quality ruleset JSON."""
     db_path = Path(__file__).resolve().parents[2] / "profiles" / "code_quality_rules_v1.json"
-    return json.loads(db_path.read_text(encoding="utf-8"))
+    database = json.loads(db_path.read_text(encoding="utf-8"))
+    if not isinstance(database, dict):
+        raise ValueError("The bundled code-quality database must be a JSON object")
+    return database
 
 
 def _gpu_keys(name: str) -> list[str]:

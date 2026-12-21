@@ -27,6 +27,16 @@ def _inputs(declaration: dict[str, Any], args: tuple[Any, ...], *, abstract: boo
                 or any(expected is not None and actual != expected
                        for actual, expected in zip(value.shape, constraint["shape"], strict=True))):
             raise ValueError("operator input shape or dtype violates its declared constraints")
+        if layout := constraint.get("layout"):
+            if (list(value.stride()) != layout["stride"]
+                    or value.storage_offset() != layout["storage_offset"]
+                    or value.untyped_storage().nbytes() != (
+                        layout["storage_size"] * value.element_size())):
+                raise ValueError("operator input layout violates its declared constraints")
+            if "alias_of" in layout and value.untyped_storage() != (
+                args[layout["alias_of"]].untyped_storage()
+            ):
+                raise ValueError("operator input storage alias violates its declared constraints")
 
 
 def operator_metadata(declaration: dict[str, Any], *args: Any) -> Any:
@@ -43,7 +53,7 @@ def build_operators(
     declarations: dict[str, Any], selected_functions: dict[str, Any],
     evidence: dict[str, Any], *, mode: str,
 ) -> dict[str, Any]:
-    """Bind only selected, already hash-verified functions; never import CUDA code."""
+    """Bind only selected, already hash-verified operator functions."""
     if mode not in {"implementation", "cpu_reference"}:
         raise ValueError("unsupported operator execution mode")
     if mode == "implementation":
@@ -100,8 +110,17 @@ def build_operators(
 
         return reference
 
-    return {name: bind(name, declaration, selected_functions["operator:" + name])
-            for name, declaration in declarations.items()}
+    operators = {}
+    for name, declaration in declarations.items():
+        if declaration.get("backend") == "triton":
+            from model_preflight.execution.triton_runtime import build_triton_operator
+
+            operators[name] = build_triton_operator(
+                name, declaration, selected_functions["operator:" + name],
+                selected_functions["reference:" + name], receipts)
+        else:
+            operators[name] = bind(name, declaration, selected_functions["operator:" + name])
+    return operators
 
 
 def finish_operator_checks(declarations: dict[str, Any], evidence: dict[str, Any]) -> None:
@@ -111,3 +130,20 @@ def finish_operator_checks(declarations: dict[str, Any], evidence: dict[str, Any
         calls = [item for item in receipts if item["name"] == name]
         if not calls or any(item.get("numerical_execution") is not True for item in calls):
             raise OperatorCoverageIncomplete(f"operator {name} CPU reference was not exercised")
+        if declarations[name].get("backend") == "triton":
+            observed = {invocation["kernel"] for item in calls for invocation in (
+                *item["kernel_launches"], *item.get("device_function_calls", []))
+                if invocation.get("completed")}
+            missing = set(declarations[name]["triton"]["kernels"]) - observed
+            if missing:
+                raise OperatorCoverageIncomplete(
+                    f"operator {name} Triton functions were not executed: {sorted(missing)}")
+            compared = {index for item in calls for index in item["gradient_comparisons"]}
+            if set(declarations[name]["gradient_inputs"]) - compared:
+                raise OperatorCoverageIncomplete(
+                    f"operator {name} Triton backward was not exercised")
+            for item in calls:
+                if (item["grad_enabled"] and set(item["required_input_gradients"])
+                        - set(item["gradient_comparisons"])):
+                    raise OperatorCoverageIncomplete(
+                        f"operator {name} Triton backward was not exercised")

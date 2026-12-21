@@ -16,8 +16,9 @@ import sys
 import tempfile
 import time
 import traceback
+from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field
 from itertools import islice
 from pathlib import Path
@@ -78,6 +79,9 @@ class PipelineState:
 
 
 def required_checks(kind: str, pipeline: dict[str, Any] | None = None) -> list[str]:
+    if kind == "triton":
+        return ["imports", "inputs", "data_provenance", "entrypoint", "reference_comparison",
+                "backward"]
     checks = COMMON_CHECKS + (["fit", "predict"] if kind == "cpu" else
                               ["forward", "loss", "backward", "optimizer_step"])
     if any(name.startswith("validation_") for name in pipeline or {}):
@@ -110,7 +114,8 @@ def pipeline_context(
         "batch_size": (int(bounded.get("training_records", 1)) if reduced_workload else
                        settings["cpu_batch_size"]) if cpu_startup else settings["train_batch_size"],
         "accumulation_steps": 1 if cpu_startup else settings.get("train_accumulation_steps", 1),
-        "precision": "fp32" if cpu_startup else settings["precision"],
+        "precision": ("fp32" if cpu_startup and submission["kind"] != "triton"
+                      else settings["precision"]),
         "bounded_startup": cpu_startup,
         "reduced_workload": reduced_workload,
     }
@@ -124,8 +129,13 @@ def _functions(
                 for item in submission["code_files"]}
     functions, identities = {}, {}
     references = {**submission["pipeline"], "entrypoint": submission["entrypoint"]}
-    references.update({"operator:" + name: declaration[operator_mode]
+    references.update({"operator:" + name: declaration[
+        "implementation" if declaration.get("backend") == "triton" else operator_mode]
                        for name, declaration in submission.get("operators", {}).items()})
+    for name, declaration in submission.get("operators", {}).items():
+        if declaration.get("backend") == "triton":
+            references["reference:" + name] = declaration["cpu_reference"]
+            references.update({"kernel:" + ref: ref for ref in declaration["triton"]["kernels"]})
     for role, reference in references.items():
         module, name = reference.split(":", 1)
         value: Any = _invoke("import", importlib.import_module, module)
@@ -135,7 +145,16 @@ def _functions(
         except AttributeError as exc:
             raise StartupFailure("SUB004", f"missing shared callable: {reference}",
                                  "contract") from exc
-        filename = inspect.getsourcefile(value) if inspect.isfunction(value) else None
+        source_function = value
+        if role.startswith("kernel:"):
+            seen: set[int] = set()
+            while not inspect.isfunction(source_function) and hasattr(source_function, "fn"):
+                if id(source_function) in seen:
+                    break
+                seen.add(id(source_function))
+                source_function = source_function.fn
+        filename = (inspect.getsourcefile(source_function)
+                    if inspect.isfunction(source_function) else None)
         if filename is None:
             raise StartupFailure("SUB004", f"{role} must reference a declared Python function",
                                  "contract")
@@ -158,7 +177,7 @@ def _functions(
                                  "contract")
         functions[role] = value
         identities[role] = {"reference": reference, "path": path, "sha256": digest,
-                            "line": value.__code__.co_firstlineno}
+                            "line": source_function.__code__.co_firstlineno}
     return functions, identities
 
 
@@ -439,6 +458,14 @@ def _loaded_code(submission: dict[str, Any]) -> list[dict[str, str]]:
 def _batch_metadata(
     batch: Any, submission: dict[str, Any], count: int, device: str,
 ) -> dict[str, Any]:
+    if (any("tensor_layout" in spec for spec in submission["inputs"]["features"].values())
+            and (type(batch) not in {dict, OrderedDict}
+                 or type(batch) is OrderedDict and dict.__len__(vars(batch))
+                 or type(batch.get("features")) not in {dict, OrderedDict}
+                 or type(batch["features"]) is OrderedDict
+                 and dict.__len__(vars(batch["features"])))):
+        raise StartupFailure("SUB005", "declared tensor layout requires ordinary batch mappings",
+                             "contract")
     if (not isinstance(batch, dict) or not isinstance(batch.get("features"), dict)
             or "target" not in batch):
         raise StartupFailure("DAT001", "collate must return features mapping and target")
@@ -455,6 +482,16 @@ def _batch_metadata(
     else:
         values.append(("target", batch["target"], expected["target"]))
     for name, value, contract in values:
+        if "tensor_layout" in contract:
+            import torch
+
+            if (contract["tensor_layout"] != "strided"
+                    or type(value) not in {torch.Tensor, torch.nn.Parameter}
+                    or value.layout != torch.strided or value.is_nested
+                    or torch.is_inference(value)):
+                raise StartupFailure(
+                    "SUB005", f"{name} tensor layout differs from the declared ordinary strided "
+                    "Tensor or Parameter contract", "contract")
         shape = list(getattr(value, "shape", []))
         tabular = submission["kind"] == "cpu" and any(
             cls.__module__.startswith("pandas.") for cls in type(value).__mro__)
@@ -492,6 +529,8 @@ def _batch_metadata(
         if device == "cpu" and hasattr(value, "device") and str(value.device) != "cpu":
             raise StartupFailure("SUB005", f"{name} is not on the CPU", "software")
         result[name] = {"shape": shape, "dtype": dtype}
+        if "tensor_layout" in contract:
+            result[name]["tensor_layout"] = "strided"
         if tabular and dtype == "dataframe":
             result[name]["native_dataframe_binding"] = {
                 "metadata": json.loads(binding.metadata), "sha256": binding.sha256,
@@ -517,7 +556,7 @@ def _batch_metadata(
 
 def prepare_pipeline(
     submission: dict[str, Any], context: dict[str, Any], evidence: dict[str, Any] | None = None,
-    *, operator_mode: str = "implementation",
+    *, operator_mode: str = "implementation", operator_stack: ExitStack | None = None,
 ) -> PipelineState:
     """The common preparation called by preflight and the actual training launcher."""
     if evidence is None:
@@ -528,6 +567,12 @@ def prepare_pipeline(
                      "source_execution": {item["path"]: [] for item in submission["code_files"]}})
     state = PipelineState(submission, {}, evidence=evidence)
     state.cached_csv_reads = context.get("_bounded_cached_csv_reads")
+    if operator_mode == "cpu_reference" and any(
+        item.get("backend") == "triton" for item in submission.get("operators", {}).values()
+    ):
+        from model_preflight.execution.triton_runtime import _prepare_builtin_helpers
+
+        _prepare_builtin_helpers()
     functions, identities = _operation(state, "imports", _functions, submission, operator_mode)
     state.functions = functions
     evidence.update({"callables": identities, "validation": {"status": "NOT_RUN"}})
@@ -535,6 +580,12 @@ def prepare_pipeline(
     if submission.get("operators"):
         from model_preflight.execution.submission_operators import build_operators
 
+        if operator_mode == "cpu_reference":
+            from model_preflight.execution.triton_runtime import triton_operator_context
+
+            if operator_stack is not None:
+                operator_stack.enter_context(triton_operator_context(
+                    submission["operators"], functions, evidence))
         context["operators"] = build_operators(submission["operators"], functions, evidence,
                                                mode=operator_mode)
     else:
@@ -547,6 +598,26 @@ def prepare_pipeline(
     resources = [Path(item["path"]).resolve() for item in submission["resources"]
                  if item["kind"] == "dataset" and item.get("required", True)
                  and item.get("startup_read", True)]
+    if submission["kind"] == "triton":
+        with _observe_dataset_reads(state, resources, {"inputs"}, reads):
+            state.batch = _call(state, "inputs", context)
+        if (not isinstance(state.batch, Mapping)
+                or set(state.batch) != set(submission["operators"])
+                or any(not isinstance(args, tuple) for args in state.batch.values())):
+            raise StartupFailure("SUB004", "inputs must map each operator name to a tensor tuple",
+                                 "contract")
+        state.evidence["data_reads"] = [{"resource": resource, "path": path}
+                                        for resource, path in sorted(reads)]
+        source = submission["inputs"]["source"]
+        if source == "files" and (not resources or not all(
+            any(read[0] == str(resource) for read in reads) for resource in resources
+        ) or not state.evidence.get("child_read_observation", {}).get("complete", True)):
+            raise StartupFailure("DAT003", "required kernel fixture reads were not observed",
+                                 "coverage", "INCONCLUSIVE")
+        state.evidence["data_source"] = source
+        state.evidence["completed_checks"].append("data_provenance")
+        state.evidence["loaded_local_code"] = _loaded_code(submission)
+        return state
     with _observe_dataset_reads(state, resources, {"dataset", "transform", "collate"}, reads):
         state.dataset = _call(state, "dataset", context)
         if any(not callable(getattr(type(state.dataset), name, None))
@@ -825,6 +896,29 @@ def execute_startup(state: PipelineState, context: dict[str, Any], *,
 
     state.evidence["required_checks"] = required_checks(state.submission["kind"],
                                                        state.submission["pipeline"])
+    if state.submission["kind"] == "triton":
+        from model_preflight.execution.submission_operators import finish_operator_checks
+        from model_preflight.execution.triton_runtime import validate_triton_entrypoint_outputs
+
+        outputs = _call(state, "entrypoint", state, context)
+        if (not isinstance(outputs, Mapping)
+                or set(outputs) != set(state.submission["operators"])
+                or any(not isinstance(value, torch.Tensor) for value in outputs.values())):
+            raise StartupFailure("SUB004", "kernel entrypoint must return each operator output",
+                                 "contract")
+        validate_triton_entrypoint_outputs(outputs)
+        differentiable = [outputs[name].sum() for name, declaration in
+                          state.submission["operators"].items() if declaration["gradient_inputs"]]
+        if differentiable:
+            _operation(state, "backward", torch.autograd.backward, differentiable)
+        state.evidence["completed_checks"].append("backward")
+        finish_operator_checks(state.submission["operators"], state.evidence)
+        state.evidence["completed_checks"].append("reference_comparison")
+        state.evidence["loaded_local_code"] = _loaded_code(state.submission)
+        state.evidence["pipeline_complete"] = True
+        state.evidence["pipeline_complete_scope"] = "declared bounded CPU kernel checks only"
+        state.evidence.pop("active_check", None)
+        return state.evidence
     if target_probe is not None:
         target_probe.observe_batch("training", state, state.dataset, state.batch, context)
     if state.submission["kind"] == "cpu":
@@ -1074,6 +1168,62 @@ def _file_resource_failure(error: BaseException) -> dict[str, Any] | None:
     return None
 
 
+def _process_creation_resource_failure(error: BaseException) -> dict[str, Any] | None:
+    """Recognize native process creation failures at verified stdlib call sites."""
+    if (not isinstance(error, OSError) or error.errno is None
+            or error.errno not in {errno.EAGAIN, errno.ENOMEM}):
+        return None
+    trace = error.__traceback__
+    if trace is None:
+        return None
+    while trace.tb_next is not None:
+        trace = trace.tb_next
+    from multiprocessing import popen_fork, util
+
+    for function, module, callee in (
+        (getattr(popen_fork.Popen, "_launch", None), popen_fork, "fork"),
+        (util.spawnv_passfds, util, "fork_exec"),
+    ):
+        code = trace.tb_frame.f_code
+        module_path = getattr(module, "__file__", None)
+        if (code is not getattr(function, "__code__", None) or not isinstance(module_path, str)
+                or Path(code.co_filename).resolve() != Path(module_path).resolve()):
+            continue
+        instructions = [item for item in dis.get_instructions(code)
+                        if item.offset <= trace.tb_lasti]
+        calls = {"CALL", "CALL_FUNCTION", "CALL_METHOD", "CALL_FUNCTION_EX"}
+        if not instructions or instructions[-1].opname not in calls:
+            continue
+        # Nested argument calls leave values above the native callable. Stop at
+        # the call that consumes it, so later cleanup calls cannot qualify.
+        for index, instruction in enumerate(instructions[:-1]):
+            if (instruction.opname not in {"LOAD_ATTR", "LOAD_METHOD"}
+                    or instruction.argval != callee):
+                continue
+            depth = 0
+            for argument in instructions[index + 1:]:
+                if argument.opcode in dis.hasjabs or argument.opcode in dis.hasjrel:
+                    break
+                depth += dis.stack_effect(argument.opcode, argument.arg)
+                if argument.opname not in calls or depth > 0:
+                    continue
+                if argument is not instructions[-1]:
+                    break
+                return {
+                    "errno": error.errno, "errno_name": errno.errorcode[error.errno],
+                    "exception_type": type(error).__name__,
+                    "operation": "os.fork" if callee == "fork" else "_posixsubprocess.fork_exec",
+                    "source_file": code.co_filename, "source_line": trace.tb_lineno,
+                    "observed_rlimit_nproc": list(
+                        posix_resource.getrlimit(posix_resource.RLIMIT_NPROC)),
+                    "observed_rlimit_as_bytes": list(
+                        posix_resource.getrlimit(posix_resource.RLIMIT_AS)),
+                    "scope": "native multiprocessing process creation resource failure; "
+                             "candidate correctness and exhausted resource unresolved",
+                }
+    return None
+
+
 @contextmanager
 def _observe_io(last_io: dict[str, Any]) -> Iterator[None]:
     """Remember the precise open call; never replace candidate IO or its exceptions."""
@@ -1140,7 +1290,7 @@ def _startup_gpu_risks(
 ) -> list[dict[str, Any]]:
     risks = []
     settings = submission["settings"]
-    if submission["kind"] == "pytorch" and str(settings["device"]).startswith("cuda"):
+    if submission["kind"] in {"pytorch", "triton"} and str(settings["device"]).startswith("cuda"):
         risks.append({"kind": "target_gpu_execution", "requires_gpu_execution": True,
                       "id": "target_gpu_execution", "behavior": "native target-device execution",
                       "reason": "CPU isolation prevents target-GPU execution",
@@ -1149,14 +1299,18 @@ def _startup_gpu_risks(
         if settings["precision"] != "fp32":
             risks.append({"kind": "target_precision", "requires_gpu_execution": True,
                           "id": "target_precision", "behavior": settings["precision"],
-                          "reason": "CPU FP32 startup does not verify target precision",
+                          "reason": "CPU startup does not verify target-device precision behavior",
                           "evidence": {"observed_dtypes": evidence.get("observed_dtypes", {})}})
     for name, declaration in submission.get("operators", {}).items():
+        interpreted = declaration.get("backend") == "triton"
         risks.append({"kind": "custom_cuda_kernel", "requires_gpu_execution": True,
                       "id": "operator:" + name, "behavior": declaration["implementation"],
-                      "reason": "the CPU reference does not verify the target kernel",
+                      "reason": ("CPU interpretation does not verify native CUDA behavior or races"
+                                 if interpreted else
+                                 "the CPU reference does not verify the target kernel"),
                       "evidence": {"cpu_reference": declaration["cpu_reference"],
-                                   "implementation_execution": "NOT_RUN"}})
+                                   "implementation_execution": ("CPU_INTERPRETER" if interpreted
+                                                                else "NOT_RUN")}})
     return risks
 
 
@@ -1233,6 +1387,10 @@ def run_startup(manifest: dict[str, Any], _scenario: dict[str, Any]) -> WorkerRe
             "FP32 is requested through context; observed dtypes cover constructed model tensors, "
             "prediction tensor leaves and loss, not internal operations or autocast behavior"
         )
+        if submission["kind"] == "triton":
+            evidence["precision_scope"] = (
+                "Kernel fixture and output dtypes are preserved and compared; "
+                "unsupported interpreter dtypes remain inconclusive")
         import torch
 
         if torch.cuda.is_initialized():  # type: ignore[no-untyped-call]
@@ -1250,7 +1408,7 @@ def run_startup(manifest: dict[str, Any], _scenario: dict[str, Any]) -> WorkerRe
               _source_imports(submission), torch.device("cpu"), _observe_io(last_io),
               target_probe if target_probe is not None else nullcontext(), file_limit,
               startup_reductions(submission, context, evidence),
-              bounded_preparation(context, evidence)):
+              bounded_preparation(context, evidence), ExitStack() as operator_stack):
             if neural_native is not None:
                 from model_preflight.execution.neural_original_workflow import (
                     execute_native_neural_workflow,
@@ -1279,7 +1437,8 @@ def run_startup(manifest: dict[str, Any], _scenario: dict[str, Any]) -> WorkerRe
                 evidence["loaded_local_code"] = _loaded_code(submission)
             else:
                 state = prepare_pipeline(submission, context, evidence,
-                                         operator_mode="cpu_reference")
+                                         operator_mode="cpu_reference",
+                                         operator_stack=operator_stack)
                 if target_probe is None:
                     evidence.update(execute_startup(state, context))
                 else:
@@ -1312,8 +1471,17 @@ def run_startup(manifest: dict[str, Any], _scenario: dict[str, Any]) -> WorkerRe
             evidence["cuda_initialized"] = (
                 torch.cuda.is_initialized())  # type: ignore[no-untyped-call]
         original = exc.original if isinstance(exc, PipelineRaised) else exc
+        from model_preflight.execution.triton_runtime import (
+            TritonContractError,
+            TritonInterpreterInfrastructureError,
+        )
+
         if isinstance(original, StartupFailure):
             failure = original
+        elif isinstance(original, TritonContractError):
+            failure = StartupFailure("RUN001", str(original))
+        elif isinstance(original, TritonInterpreterInfrastructureError):
+            failure = StartupFailure("INFRA003", str(original), "infra", "INTERNAL_ERROR")
         elif (write_failure := _missing_output_write(original, submission, last_io)) is not None:
             evidence["failure_io"] = write_failure
             failure = StartupFailure("RUN001", f"native output write failed: {original}")
@@ -1327,6 +1495,11 @@ def run_startup(manifest: dict[str, Any], _scenario: dict[str, Any]) -> WorkerRe
             evidence["resource_error"] = resource_failure
             failure = StartupFailure("INFRA003", f"CPU file resource unavailable: {original}",
                                      "infra", "INTERNAL_ERROR")
+        elif (process_failure := _process_creation_resource_failure(original)) is not None:
+            evidence["resource_error"] = process_failure
+            failure = StartupFailure(
+                "RUN002", f"CPU process creation resource unavailable: {original}",
+                "coverage", "INCONCLUSIVE")
         elif isinstance(original, (FileNotFoundError, ModuleNotFoundError)):
             failure = StartupFailure("SET001", str(original), "setup")
         elif evidence.get("sample", {}).get("selection_before_transform") and any(

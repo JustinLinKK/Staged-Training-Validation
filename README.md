@@ -4,6 +4,15 @@ Validate a generated training job's launch contract and bounded CPU startup befo
 The checker follows the declared real data preparation, model, loss and optimizer, or the real
 fit/predict path for CPU algorithms. It does not initialize or execute a GPU.
 
+[Explicit Triton kernels](docs/triton.md) are supported standalone and inside PyTorch pipelines.
+The CPU worker interprets declared kernels and compares outputs and required gradients with
+their references; native CUDA behavior remains a separate GPU validation obligation.
+The [merged checker validation](docs/evaluation/triton-contracts-20261220.md) covers the 26
+incomplete contracts from the [500-case CPU evaluation](docs/evaluation/triton500-20261220.md).
+All 26 completed contracts passed the bounded checks with GPU risk retained. The original
+controls remain inconclusive. [Jetson results](docs/evaluation/triton-jetson-20261219.md)
+have their own version and device scope.
+
 The current workflow enables reduced workloads and speculative static admission by default.
 `submit()` shares **four concurrent checks** in one host process. Each request has a **300-second
 total budget**, including waiting for a slot. A provisional result permits queuing while the same
@@ -18,8 +27,9 @@ and explicitly identifies its measured checker versions; it is not a rerun of th
 
 ## Install
 
-Use Python 3.10+ on Linux or WSL2, the intended candidate environment and working bubblewrap
-user namespaces. Install the candidate's dependencies and make its declared assets available.
+Use Python 3.10+ on Linux or WSL2 in the intended candidate environment. The default CPU
+worker uses `process_sandbox`. Select `MODEL_PREFLIGHT_ISOLATION=bubblewrap` to require
+namespace isolation. Install the candidate's dependencies and make its declared assets available.
 The public PyPI package named `model-preflight` is unrelated; install this repository:
 
 ```bash

@@ -9,6 +9,7 @@ Core codes:
 |---|---|
 | Submission/startup | `SUB001` incomplete or invalid submission contract, `SET001` missing declared resources/dependencies in the matched environment, `INF001` checker/worker environment mismatch |
 | Source/import | `SRC001` syntax, `SRC002` import/entry resolution, `SRC_ADAPTER_SIGNATURE001` incompatible adapter factory signature |
+| Triton static | `TRITON001` launch/signature, `TRITON002` compile-time block dimensions, `TRITON003` block/mask broadcast, `TRITON004` dot shape, `TRITON005` proven active-lane bounds defect, `TRITON101` unresolved static coverage |
 | Device/batch | `DEV001` hard-coded CUDA, `DEV002` direct `.cuda()`, `BAT001` literal batch |
 | Data/shape | `DAT001` input contract, `DAT002` target dtype, `DAT003` declared dependency metadata, `SHP001` rank, `SHP002` matmul, `SHP003` residual/broadcast, `SHP004` reshape, `SHP005` trusted operator contract violation |
 | Construction/output/loss | `CON001`, `OUT001`, `LOS001`, `VAL001`, `FIX001` |
@@ -21,6 +22,17 @@ Core codes:
 `confirmed_candidate_failure`, `inconclusive`, `checker_error`, `risk`, and `informational`
 classifications are intentionally separate. Timeout alone never becomes a candidate defect, and
 an export/meta failure alone never hard-rejects a candidate.
+
+For [Triton](triton.md), completed guarded CPU interpretation and reference comparison can
+resolve a static coverage gap for the same declared kernel. The original finding remains in
+the report alongside its bounded resolution. Actual interpreter output, gradient or memory
+contract violations use `RUN001`; unsupported interpreter behavior uses `RUN002` and keeps
+incomplete coverage. Neither static nor interpreter success establishes native CUDA correctness.
+
+`RUN002` also covers observed native multiprocessing creation failures with `EAGAIN` or
+`ENOMEM`. The receipt identifies the verified stdlib call site and observed resource limits;
+it does not assume which resource was exhausted. Arbitrary candidate-raised errors with the
+same errno remain failures. These are execution-environment constraints, not dataset defects.
 
 `INFRA003` includes a confirmed file-size limit during checkpoint writing. Torch may
 wrap the write error with a cleanup error; the observer correlates the original exception,

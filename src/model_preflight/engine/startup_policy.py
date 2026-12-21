@@ -133,6 +133,32 @@ def resolve_startup_findings(
             candidates = [file for file in files if file.endswith("/" + finding.file)]
             if len(candidates) == 1:
                 path = candidates[0]
+        interpreted = []
+        if finding.classification in {Classification.INCONCLUSIVE, Classification.RISK}:
+            for operator in receipt.get("operators", []):
+                if (operator.get("execution") != "TRITON_CPU_INTERPRETER"
+                        or operator.get("output_comparison") != "MATCH"):
+                    continue
+                references = {operator["implementation"], *(
+                    invocation["kernel"] for invocation in (
+                        *operator.get("kernel_launches", []),
+                        *operator.get("device_function_calls", []))
+                    if invocation.get("completed"))}
+                if (finding.code == "TRITON101"
+                        and finding.evidence.get("kernel") in references) or (
+                    finding.code == "GPU003" and finding.operation == "import"
+                    and finding.evidence.get("import", "").split(".")[0] == "triton"
+                    and path in files and path in {
+                        submission.get("callable_files", {}).get(ref) for ref in references}
+                ):
+                    interpreted.append(operator["name"])
+        if interpreted:
+            resolutions.append({"original_diagnostic": finding.to_dict(),
+                                "contract_sha256": contract_sha256,
+                                "resolution": "bounded_triton_interpreter_comparison",
+                                "operators": interpreted,
+                                "interpretation": "native CUDA behavior remains unverified"})
+            continue
         matches = []
         if (finding.classification in {Classification.INCONCLUSIVE, Classification.RISK}
                 and path is not None and path in files and type(finding.line) is int):

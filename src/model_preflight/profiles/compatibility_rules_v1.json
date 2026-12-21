@@ -1,7 +1,13 @@
 {
   "schema_version": 1,
-  "ruleset_version": "2026-12-08.2",
+  "ruleset_version": "2026-12-19.1",
   "sources": {
+    "triton": {
+      "url": "https://github.com/triton-lang/triton/blob/v3.6.0/README.md#compatibility",
+      "compiler_url": "https://github.com/triton-lang/triton/blob/v3.6.0/third_party/nvidia/backend/compiler.py",
+      "document_version": "3.6.0",
+      "verified_on": "2026-12-19"
+    },
     "compute_capability": {
       "url": "https://developer.nvidia.com/cuda/gpus",
       "legacy_url": "https://developer.nvidia.com/cuda/gpus/legacy",
@@ -31,6 +37,7 @@
     "a100": "8.0", "a100sxm4": "8.0", "a100pcie": "8.0", "a30": "8.0",
     "a10": "8.6", "a40": "8.6", "rtxa5000": "8.6", "rtxa6000": "8.6",
     "rtx3090": "8.6", "rtx3080": "8.6",
+    "orin": "8.7",
     "l4": "8.9", "l40": "8.9", "l40s": "8.9", "rtx4090": "8.9",
     "rtx4080": "8.9", "rtx6000ada": "8.9",
     "h100": "9.0", "h100sxm5": "9.0", "h100pcie": "9.0",
@@ -45,11 +52,20 @@
     "7.5": "turing",
     "8.0": "ampere",
     "8.6": "ampere",
+    "8.7": "ampere",
     "8.9": "ada",
     "9.0": "hopper",
     "10.0": "blackwell_datacenter",
     "10.3": "blackwell_datacenter",
     "12.0": "blackwell_workstation_consumer"
+  },
+  "triton": {
+    "verified_versions": ["3.6.0"],
+    "features": {
+      "jit": {"minimum_compute_capability": "8.0"},
+      "fp8e4nv": {"minimum_compute_capability": "8.9"},
+      "num_ctas_cluster": {"minimum_compute_capability": "9.0"}
+    }
   },
   "transformer_engine": {
     "verified_versions": ["2.21.0"],

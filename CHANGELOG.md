@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased
+
+- Collect observed dependency pins and exact operator layouts for Triton contracts; verify
+  optional ordinary-strided feature declarations in mixed PyTorch pipelines.
+- Extend bounded static inference for layouts, supported PyTorch metadata, constant loops and
+  exhaustive disjoint atomic addresses while retaining unknown integer and mutation effects.
+- Interpret bounded BF16 storage, rounded arithmetic and FP32-accumulating dot products, plus
+  disjoint int32/float32 atomic addition. Native GPU numerics and concurrency remain unverified.
+- Document the preparation evidence MLE Agent must supply without extending the request deadline.
+
+## 0.4.0 - 2026-12-19
+
+- Add explicit Triton kernels to mixed PyTorch pipelines and standalone submissions.
+- Analyze declared launches and target requirements without candidate imports; recognize Orin
+  metadata and record the selected Triton/PTXAS toolchain.
+- Run Triton 3.6.0 in the bounded CPU interpreter with guarded memory access, reference output
+  and gradient comparisons, pinned autotune configurations and per-kernel receipts.
+- Preserve incomplete coverage for unsupported operations and native CUDA obligations.
+  Existing speculative admission, cancellation and total request budgets remain in effect.
+- Add worker-bound standalone and mixed examples and the Triton integration guide.
+- Preserve scientific-notation numbers in JSON manifests and distinguish verified native
+  process-creation resource failures from candidate execution errors.
+
 ## 0.3.0 - 2026-12-11
 
 Contract-based bounded startup and explicit speculative admission.
