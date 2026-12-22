@@ -74,6 +74,246 @@ def test_shape_constraints_detect_real_operator_mismatches(expression, code):
     assert analyze(SOURCE.replace('return self.head(x)', f'return {expression}'))['code'] == code
 
 
+UNARY_SOURCE = SOURCE.replace("*scenario['input_shape'])",
+                              "*scenario['input_shape'], dtype=torch.float32)")
+
+
+@pytest.mark.parametrize('expression,operation', [
+    ('x.tanh()', torch.tanh), ('torch.sin(x)', torch.sin), ('torch.cos(x)', torch.cos),
+    ('torch.log1p(x)', torch.log1p), ('x.expm1()', torch.expm1), ('torch.erf(x)', torch.erf),
+    ('torch.rsqrt(x)', torch.rsqrt), ('x.exp()', torch.exp), ('torch.exp2(x)', torch.exp2),
+    ('torch.sinh(x)', torch.sinh), ('x.asinh()', torch.asinh), ('torch.atan(x)', torch.atan),
+    ('x.log2()', torch.log2), ('x.neg()', torch.neg), ('torch.cosh(x)', torch.cosh),
+    ('torch.nn.functional.leaky_relu(x)', torch.nn.functional.leaky_relu),
+    ('torch.nn.functional.leaky_relu(input=x, negative_slope=0.2, inplace=False)',
+     lambda x: torch.nn.functional.leaky_relu(x, negative_slope=0.2)),
+    ('torch.nn.functional.leaky_relu(x, 0.2, False)',
+     lambda x: torch.nn.functional.leaky_relu(x, negative_slope=0.2)),
+    ('torch.nn.functional.elu(x)', torch.nn.functional.elu),
+    ('torch.nn.functional.elu(input=x, alpha=0.8, inplace=False)',
+     lambda x: torch.nn.functional.elu(x, alpha=0.8)),
+    ('torch.nn.functional.elu(x, 0.8, False)',
+     lambda x: torch.nn.functional.elu(x, alpha=0.8)),
+    ('torch.nn.functional.hardswish(input=x, inplace=False)', torch.nn.functional.hardswish),
+    ('torch.nn.functional.mish(x, False)', torch.nn.functional.mish),
+    ('torch.nn.functional.relu6(x, inplace=False)', torch.nn.functional.relu6),
+    ('torch.nn.functional.softsign(input=x)', torch.nn.functional.softsign),
+])
+@pytest.mark.parametrize(('shape', 'dtype'), [
+    ((), torch.float16), ((0,), torch.bfloat16),
+    ((2, 3, 4), torch.float32), ((2, 3), torch.float64),
+])
+def test_floating_unary_shapes_match_pytorch_without_reusing_storage(
+    expression, operation, dtype, shape,
+):
+    from model_preflight.checks.source.shapes import Interpreter, Tensor
+
+    interpreter = Interpreter(ast.parse('import torch'))
+    tensor = Tensor(shape, floating=True, strided=True, requires_grad=False, leaf=True,
+                    storage_size=48, storage_offset=1)
+    result = interpreter.expr(ast.parse(expression, mode='eval').body,
+                              {**interpreter.env, 'x': tensor})
+    expected = operation(torch.zeros(shape, dtype=dtype))
+    assert result.shape == tuple(expected.shape)
+    assert result.floating == expected.dtype.is_floating_point is True
+    assert result is not tensor
+    assert result.storage_size is None and result.storage_offset is None
+
+
+@pytest.mark.parametrize('expression', [
+    'x.tanh()', 'torch.sin(x)', 'torch.cos(x)', 'torch.sin(input=x)', 'torch.cos(input=x)',
+    'torch.flip(x, dims=(-1,))', 'x.flip([0])', 'torch.roll(x, shifts=1, dims=-1)',
+    'x.roll(-2, 0)', 'torch.roll(x, 3)', 'x.roll(shifts=(1,), dims=(-1,))',
+])
+def test_floating_unary_propagation_retains_downstream_shape_errors(expression):
+    source = UNARY_SOURCE.replace('x = self.conv(x)', f'x = {expression}\n        x = self.conv(x)')
+    assert analyze(source)['output_shape'] == [2, 1]
+    assert analyze(source.replace('width * 2, 1', 'width, 1'))['code'] == 'SHP002'
+
+
+@pytest.mark.parametrize('name', ['leaky_relu', 'elu', 'hardswish', 'mish', 'relu6', 'softsign'])
+def test_functional_activation_aliases_retain_downstream_shape_errors(name):
+    source = f'from torch.nn.functional import {name} as activation\n' + UNARY_SOURCE
+    source = source.replace('x = self.conv(x)',
+                            'x = activation(input=x)\n        x = self.conv(x)')
+    assert analyze(source)['output_shape'] == [2, 1]
+    assert analyze(source.replace('width * 2, 1', 'width, 1'))['code'] == 'SHP002'
+    shadowed = source.replace(f'from torch.nn.functional import {name} as activation',
+                              f'from unrelated import {name} as activation')
+    assert analyze(shadowed)['status'] == 'UNKNOWN'
+
+
+@pytest.mark.parametrize(('expression', 'shape'), [
+    ('torch.flip(x, dims=(-1,))', (2, 3)), ('x.flip([0])', (2, 3)),
+    ('torch.flip(input=x, dims=(0, 1))', (0, 3)), ('x.flip(0, -1)', (2, 3)),
+    ('x.flip(dims=[])', (2, 3)), ('torch.flip(x, (0,))', ()), ('x.flip(-1)', ()),
+    ('torch.roll(x, shifts=1, dims=-1)', (2, 3)), ('x.roll(-2, 0)', (2, 3)),
+    ('torch.roll(input=x, shifts=3)', (2, 3)),
+    ('x.roll(shifts=(1,), dims=(-1,))', (0, 3)),
+    ('torch.roll(x, (1, 2), (0, 0))', (2, 3)), ('x.roll([1, 2], [0, -2])', (2, 3)),
+    ('torch.roll(x, 1)', ()), ('x.roll((1,), ())', ()), ('x.roll(1, None)', ()),
+])
+@pytest.mark.parametrize('dtype', [torch.float32, torch.int64])
+def test_flip_and_roll_shapes_match_pytorch_with_fresh_metadata(expression, shape, dtype):
+    from model_preflight.checks.source.shapes import Interpreter, Tensor
+
+    interpreter = Interpreter(ast.parse('import torch'))
+    tensor = Tensor(shape, floating=dtype.is_floating_point, strided=True, requires_grad=False,
+                    leaf=True, storage_size=48, storage_offset=1)
+    result = interpreter.expr(ast.parse(expression, mode='eval').body,
+                              {**interpreter.env, 'x': tensor})
+    expected = eval(expression, {'torch': torch, 'x': torch.zeros(shape, dtype=dtype)})
+    assert result.shape == tuple(expected.shape)
+    assert result.floating == expected.dtype.is_floating_point
+    assert result is not tensor
+    assert result.storage_size is None and result.storage_offset is None
+
+
+@pytest.mark.parametrize('expression', [
+    'torch.flip()', 'torch.flip(x)', 'torch.flip(0.5, (0,))', 'torch.flip(x, 0)',
+    'torch.flip(x, (0,), dims=(0,))', 'torch.flip(x, (0,), input=x)',
+    'torch.flip(x, (0,), out=x)', 'torch.flip(x, (0, 0))', 'x.flip(0, -2)',
+    'x.flip()', 'x.flip(dims=0)', 'x.flip((True,))', 'x.flip((2,))', 'x.flip((-3,))',
+    'x.flip((0,), dims=(0,))', 'x.flip((0,), (1,))', 'x.flip_((0,))',
+    'torch.roll(x)', 'torch.roll(x, 1, 0, 1)', 'torch.roll(x, 1, shifts=1)',
+    'torch.roll(x, 1, 0, dims=0)', 'torch.roll(x, 1, input=x)',
+    'torch.roll(x, 1, out=x)', 'torch.roll(x, (), ())', 'torch.roll(x, (1, 2))',
+    'x.roll(1, (0, 1))', 'x.roll(True, 0)', 'x.roll(1.5)', 'x.roll(2**63)',
+    'x.roll(1, True)', 'x.roll(1, 2)', 'x.roll(1, -3)', 'x.roll(external_shift)',
+    'torch.roll(x.sum(), 1, 0)', 'x.roll_(1)',
+])
+def test_flip_and_roll_unsupported_forms_remain_unknown(expression):
+    from model_preflight.checks.source.shapes import Interpreter, Tensor, Unsupported
+
+    interpreter = Interpreter(ast.parse('import torch'))
+    with pytest.raises(Unsupported):
+        interpreter.expr(ast.parse(expression, mode='eval').body,
+                         {**interpreter.env, 'x': Tensor((2, 3), floating=True)})
+
+
+@pytest.mark.parametrize('expression', [
+    'x.tanh()', 'torch.sin(x)', 'torch.cos(x)',
+    'torch.log1p(x)', 'x.expm1()', 'torch.erf(x)', 'torch.rsqrt(x)', 'x.exp()', 'torch.exp2(x)',
+    'torch.sinh(x)', 'x.asinh()', 'torch.atan(x)', 'x.log2()', 'x.neg()', 'torch.cosh(x)',
+    'torch.nn.functional.leaky_relu(x)', 'torch.nn.functional.elu(x)',
+    'torch.nn.functional.hardswish(x)', 'torch.nn.functional.mish(x)',
+    'torch.nn.functional.relu6(x)', 'torch.nn.functional.softsign(x)',
+])
+@pytest.mark.parametrize('floating', [False, None])
+def test_unary_unmodeled_dtype_promotion_remains_unknown(expression, floating):
+    from model_preflight.checks.source.shapes import Interpreter, Tensor, Unsupported
+
+    interpreter = Interpreter(ast.parse('import torch'))
+    with pytest.raises(Unsupported, match='known floating dtype'):
+        interpreter.expr(ast.parse(expression, mode='eval').body,
+                         {**interpreter.env, 'x': Tensor((2, 3), floating=floating)})
+
+
+@pytest.mark.parametrize('expression', [
+    'x.tanh(1)', 'x.tanh(input=x)', 'x.tanh(out=x)', 'x.tanh_()',
+    'torch.sin()', 'torch.cos(0.5)', 'torch.sin(x, x)', 'torch.cos(x, input=x)',
+    'torch.sin(input=x, input=x)',
+    'torch.sin(x, out=x)', 'torch.cos(x, out=None)',
+    'torch.sin(x, dtype=torch.float32)', 'torch.cos(x, inplace=True)',
+    'torch.log1p(x, out=x)', 'torch.erf(0.5)', 'torch.rsqrt(x, x)', 'torch.exp2(x, input=x)',
+    'x.exp(1)', 'x.expm1(out=x)', 'x.exp_()', 'x.expm1_()',
+    'torch.sinh(x, out=x)', 'torch.atan(0.5)', 'torch.cosh(x, x)', 'x.asinh(1)',
+    'x.log2(out=x)', 'x.neg(input=x)', 'x.neg_()', 'x.log2_()',
+    'torch.nn.functional.leaky_relu()', 'torch.nn.functional.leaky_relu(0.5)',
+    'torch.nn.functional.leaky_relu(x, 0.2, False, 0)',
+    'torch.nn.functional.leaky_relu(x, input=x)',
+    'torch.nn.functional.leaky_relu(x, 0.2, negative_slope=0.1)',
+    'torch.nn.functional.leaky_relu(x, negative_slope=None)',
+    'torch.nn.functional.leaky_relu(x, negative_slope=True)',
+    'torch.nn.functional.leaky_relu(x, negative_slope=x)',
+    'torch.nn.functional.leaky_relu(x, negative_slope=1e309)',
+    'torch.nn.functional.leaky_relu(x, inplace=True)',
+    'torch.nn.functional.leaky_relu(x, 0.2, True)',
+    'torch.nn.functional.elu(x, alpha="0.8")',
+    'torch.nn.functional.elu(x, 0.8, alpha=0.8)',
+    'torch.nn.functional.elu(x, 0.8, False, inplace=False)',
+    'torch.nn.functional.elu(x, alpha=external_alpha)',
+    'torch.nn.functional.elu(x, alpha=1e309)',
+    'torch.nn.functional.elu(x, inplace=True)', 'torch.nn.functional.elu(x, 0.8, True)',
+    'torch.nn.functional.hardswish(x, True)',
+    'torch.nn.functional.hardswish(x, inplace=external_flag)',
+    'torch.nn.functional.hardswish(x, inplace=0)',
+    'torch.nn.functional.mish(x, inplace=True)',
+    'torch.nn.functional.mish(x, False, inplace=False)',
+    'torch.nn.functional.relu6(x, inplace=True)', 'torch.nn.functional.relu6(x, out=x)',
+    'torch.nn.functional.softsign(x, inplace=False)', 'torch.nn.functional.softsign(x, x)',
+    'torch.nn.functional.softsign(input=x, input=x)',
+    'torch.nn.functional.softsign(x, dtype=torch.float32)',
+    'torch.nn.functional.leaky_relu_(x)', 'torch.nn.functional.elu_(x)',
+])
+def test_unary_invalid_overloads_and_mutating_forms_remain_unknown(expression):
+    source = UNARY_SOURCE.replace('x = self.conv(x)', f'x = {expression}\n        x = self.conv(x)')
+    assert analyze(source)['status'] == 'UNKNOWN'
+
+
+@pytest.mark.parametrize('name', ['sin', 'cos', 'expm1', 'asinh', 'log2', 'neg'])
+def test_unary_function_alias_is_resolved_without_accepting_shadowed_exports(name):
+    source = f'from torch import {name} as wave\n' + UNARY_SOURCE
+    source = source.replace('x = self.conv(x)', 'x = wave(input=x)\n        x = self.conv(x)')
+    assert analyze(source)['output_shape'] == [2, 1]
+    shadowed = source.replace(f'from torch import {name} as wave',
+                              f'from unrelated import {name} as wave')
+    assert analyze(shadowed)['status'] == 'UNKNOWN'
+
+
+@pytest.mark.parametrize('expression', [
+    'x.tanh()', 'torch.sin(x * 2 + 1)', 'torch.cos(x * 2 + 1)',
+    'torch.log1p(x)', 'x.expm1()', 'torch.erf(x)', 'torch.rsqrt(x)', 'x.exp()', 'torch.exp2(x)',
+    'torch.sinh(x)', 'x.asinh()', 'torch.atan(x)', 'x.log2()', 'x.neg()', 'torch.cosh(x)',
+    'torch.nn.functional.leaky_relu(x, negative_slope=0.2)',
+    'torch.nn.functional.elu(x, alpha=0.8)',
+    'torch.nn.functional.hardswish(x)', 'torch.nn.functional.mish(x)',
+    'torch.nn.functional.relu6(x)', 'torch.nn.functional.softsign(x)',
+    'torch.flip(x, dims=(-1,))', 'x.flip([0])', 'torch.roll(x, shifts=1, dims=-1)',
+    'x.roll(-2, 0)', 'torch.roll(x, 3)', 'x.roll(shifts=(1,), dims=(-1,))',
+])
+def test_mixed_reference_unary_shapes_keep_existing_arithmetic_and_cast_inference(expression):
+    from pathlib import Path
+
+    from model_preflight.checks.source.shapes import analyze_submission_shapes
+
+    source = '''
+import torch
+DTYPE = torch.float32
+
+def reference(x):
+    return EXPRESSION
+
+class Model(torch.nn.Module):
+    def __init__(self, operation):
+        super().__init__()
+        self.operation = operation
+        self.weight = torch.nn.Parameter(torch.ones((1,), dtype=DTYPE))
+    def forward(self, x):
+        return self.operation((x[0] * self.weight).to(DTYPE)).tanh()
+
+def model(context):
+    return Model(context['operators']['wave'])
+
+def forward(model, batch, context):
+    return model((batch['features']['x'],))
+'''.replace('EXPRESSION', expression)
+    path = Path('/candidate/pipeline.py')
+    submission = {
+        'code_root': str(path.parent), 'resources': [], 'paths': {}, 'dependencies': [],
+        'pipeline': {'model': 'pipeline:model', 'forward': 'pipeline:forward'},
+        'settings': {'cpu_batch_size': 2, 'parameters': {}, 'seed': 42},
+        'inputs': {'features': {'x': {'shape': ['batch', 5], 'dtype': 'float32'}},
+                   'target': {'shape': ['batch', 5], 'dtype': 'float32'}},
+        'operators': {'wave': {'backend': 'triton', 'cpu_reference': 'pipeline:reference'}},
+    }
+    result = analyze_submission_shapes({path: ast.parse(source)}, submission)
+    assert result['status'] == 'PASS', result
+    assert result['output_shape'] == [2, 5]
+    assert result['candidate_imported'] is False
+    assert result['device_execution'] == 'NOT_RUN'
+
+
 def test_recursive_candidate_is_bounded():
     source = SOURCE.replace('return Model()', 'return self.build_model(context)')
     assert analyze(source)['status'] == 'UNKNOWN'

@@ -1688,8 +1688,8 @@ def test_declared_bilinear_interpolation_keeps_shape_and_option_boundaries(
     ('torch.empty((2, 1), dtype=torch.float8_e4m3fn).sin().reshape(99)',
      'UNKNOWN', 'known floating dtype'),
     ('output.float().sin_().reshape(99)', 'UNKNOWN', 'tensor.sin_'),
-    ('output.float().sin().cos().reshape(99)', 'UNKNOWN', 'tensor.cos'),
-    ('torch.sin(output.float()).reshape(99)', 'UNKNOWN', 'call torch.sin'),
+    ('output.float().sin().cos().reshape(99)', 'FAIL', 'SHP004'),
+    ('torch.sin(output.float()).reshape(99)', 'FAIL', 'SHP004'),
 ])
 def test_tensor_sin_preserves_only_supported_shape_information(
     tmp_path, expression, status, reason,

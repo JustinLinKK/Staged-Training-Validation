@@ -135,10 +135,19 @@ Resolved local wrappers, declared JIT device helpers and an unmodified
 `torch.autograd.Function.apply` can be followed within shared expression and call-depth
 limits. Overridden dispatch, opaque side effects and unresolved strides remain unknown.
 Logical tensor shapes do not establish storage layout, backward correctness or CUDA safety.
-Constant builtin `range` loops and compile-time `tl.cdiv` with a positive divisor are handled
-within the same expression budget. Kernel loop indices retain runtime integer semantics;
-dynamic bounds, unsupported loop effects and unresolved carries remain unknown. Atomic
-address checks require exhaustive coverage of the bounded launch before claiming disjointness.
+Constant builtin `range` loops, kernel `tl.range` and `tl.static_range` loops with resolved
+integer bounds and compile-time `tl.cdiv` with a positive divisor share one expression budget.
+The analyzer unrolls `tl.static_range` with constexpr indices. Ordinary kernel loop
+indices retain runtime integer semantics. For `tl.range`, resolved `num_stages`,
+`loop_unroll_factor`, `flatten`, `disallow_acc_multi_buffer` and `disable_licm` hints
+do not change the iteration sequence. The checker does not simulate compiler scheduling.
+For `tl.range`, direct `tl.program_id` and `tl.num_programs` expressions can supply
+resolved scalar bounds and positive runtime steps. Unresolved bounds and effects
+remain unknown. For direct atomic adds the
+analyzer can enumerate grids of up to 64 programs. A resolved `tl.num_programs(axis)`
+provides the actual launch extent for that axis, including implicit dimensions of size one.
+The result remains a runtime integer, even when the grid is known statically.
+Atomic address checks require exhaustive coverage before claiming disjointness.
 
 The target metadata must describe the intended GPU environment, including Triton, PyTorch,
 CUDA runtime, driver and selected PTX assembler versions. Triton JIT requires a supported
@@ -175,13 +184,23 @@ rounding the FP32 accumulator back to BF16. Direct BF16 reductions, unsupported 
 and other uncovered BF16 operations remain inconclusive. This does not certify device rounding, subnormal handling
 or compiler fusion, and it does not silently replace the candidate with an FP32 algorithm.
 
+The CPU worker reads scalar int32 tensor bounds for `tl.range` from the interpreter's
+single-element storage. Vector bounds, including one-element vectors, remain unsupported.
+
 Guarded `tl.atomic_add` supports int32 and float32 output addresses that do not repeat within
 a launch, up to 65,536 observed addresses. Bounds and input-mutation guards precede the native
-CPU interpreter operation; outputs and required gradients still need to match the reference.
-Repeated atomic targets, other atomics, indirect pointer chasing, unsupported descriptors and
-inline assembly remain inconclusive. Atomic receipts explicitly retain unverified GPU
-concurrency. Compiler-generated Inductor kernels and Gluon remain outside this explicit-kernel
-contract. CPU interpretation does not verify native lowering, GPU races or performance.
+CPU interpreter operation. Outputs and required gradients still need to match the reference.
+
+One shared-write case is supported. A straight-line kernel ends in a single GPU-scope
+scalar FP32 add per program and discards its return value. The worker requires a fresh
+`torch.zeros` or `torch.zeros_like` output, reads confined to input storage and exactly
+two or three contributions per output element from at most 64 programs. A scalar
+boolean mask must enable every contribution for shared writes. The worker checks
+every addition order against the observed result, bit for bit. The launch
+records `paired_atomic_add` or `bounded_atomic_add` evidence respectively. Order-sensitive
+sums, other repeated targets, unsupported atomics, indirect pointer chasing, descriptors
+and inline assembly remain inconclusive. GPU concurrency, native lowering and performance
+remain unverified. Compiler-generated Inductor kernels and Gluon are outside this contract.
 
 Valid complete CPU checks return `PASS_WITH_RISK` for a CUDA target. A demonstrated output,
 gradient or bounds defect returns `FAIL`. Incomplete active coverage with valid prerequisites

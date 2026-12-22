@@ -7,8 +7,13 @@ this module never sets interpreter environment variables or initializes CUDA.
 
 from __future__ import annotations
 
+import ast
 import inspect
+import itertools
+import math
 import os
+import textwrap
+import weakref
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from importlib.metadata import distribution
@@ -139,6 +144,81 @@ def _compare(actual: Any, expected: Any, declaration: dict[str, Any], label: str
         raise TritonContractError(f"Triton {label} differs from CPU reference: {exc}") from exc
 
 
+class _PairedAdd:
+    """Witness two or three independent FP32 additions to each zeroed output element."""
+
+    def __init__(self, output: Any) -> None:
+        self.output = output
+        self.terms: dict[int, list[float]] = {}
+        self.repeated = False
+        self.valid = True
+
+    @staticmethod
+    def output_name(function: Any) -> str | None:
+        if "atomic_add" not in function.__code__.co_names:
+            return None
+        from model_preflight.checks.source.triton import paired_atomic_output
+
+        try:
+            definition = ast.parse(textwrap.dedent(inspect.getsource(function))).body[0]
+        except (OSError, TypeError, SyntaxError, IndexError):
+            return None
+        if not isinstance(definition, ast.FunctionDef):
+            return None
+        return paired_atomic_output(definition)
+
+    @classmethod
+    def prepare(cls, output: Any,
+                zeroed: weakref.WeakValueDictionary[int, Any]) -> _PairedAdd | None:
+        import torch
+
+        from model_preflight.checks.source.triton import _MAX_ATOMIC_PROGRAMS
+
+        if (type(output) is not torch.Tensor or output.device.type != "cpu"
+                or zeroed.pop(id(output), None) is not output
+                or output.dtype != torch.float32 or output.layout != torch.strided
+                or not output.is_contiguous() or not 0 < output.numel() <= _MAX_ATOMIC_PROGRAMS // 2
+                or torch.count_nonzero(output).item()):
+            return None
+        return cls(output)
+
+    def record(self, address: int, value: float) -> bool:
+        offset = address - self.output.data_ptr()
+        if not self.valid or not 0 <= offset < self.output.numel() * 4 or not math.isfinite(value):
+            return False
+        terms = self.terms.setdefault(offset // 4, [])
+        if len(terms) >= 3:
+            return False
+        self.repeated |= bool(terms)
+        terms.append(value)
+        return True
+
+    def verify(self, launch: dict[str, Any]) -> None:
+        import torch
+
+        from model_preflight.checks.source.triton import _MAX_ATOMIC_PROGRAMS
+
+        count = self.output.numel()
+        programs = math.prod(launch["grid"])
+        writers, remainder = divmod(programs, count)
+        if (not self.valid or programs > _MAX_ATOMIC_PROGRAMS or remainder or writers not in {2, 3}
+                or any(len(self.terms.get(i, [])) != writers for i in range(count))):
+            raise OperatorCoverageIncomplete(
+                "Triton atomic_add requires two or three independent writers")
+        terms = self.output.new_tensor([self.terms[i] for i in range(count)]).unbind(1)
+        actual = self.output.reshape(-1).view(torch.int32)
+        for order in itertools.permutations(terms):
+            total = torch.zeros_like(order[0])
+            for term in order:
+                total = total + term
+            if not torch.isfinite(total).all() or not torch.equal(total.view(torch.int32), actual):
+                raise OperatorCoverageIncomplete("Triton atomic_add order is not proven invariant")
+        launch["paired_atomic_add" if writers == 2 else "bounded_atomic_add"] = {
+            "addresses": count, "updates_per_address": writers, "initial_value": 0,
+            "cpu_orders": "BOTH_BITWISE_MATCH" if writers == 2 else "ALL_SIX_BITWISE_MATCH",
+            "gpu_concurrency": "NOT_VALIDATED"}
+
+
 class _InterpreterSession:
     def __init__(self, declarations: dict[str, Any], functions: dict[str, Any],
                  evidence: dict[str, Any]) -> None:
@@ -155,6 +235,9 @@ class _InterpreterSession:
         self.reference_execution = False
         self.bounds: list[tuple[int, int]] = []
         self.launch: dict[str, Any] | None = None
+        self.paired: _PairedAdd | None = None
+        self.pair_outputs: dict[Any, str] = {}
+        self.zeroed: weakref.WeakValueDictionary[int, Any] = weakref.WeakValueDictionary()
         self.outputs: dict[str, list[Any]] = {}
         self.input_bounds: dict[int, list[tuple[int, int]]] = {}
         self.kernels: dict[Any, str] = {}
@@ -168,14 +251,44 @@ class _InterpreterSession:
                 if leaf in self.kernels and self.kernels[leaf] != reference:
                     raise OperatorCoverageIncomplete("Triton kernel aliases are not supported")
                 self.kernels[leaf] = reference
+                output = _PairedAdd.output_name(leaf.fn)
+                if output is not None:
+                    self.pair_outputs[leaf] = output
         evidence["triton_interpreter"] = {
             "version": triton.__version__, "execution": "CPU_INTERPRETER",
             "cuda_execution": "NOT_RUN", "cuda_equivalence": "NOT_ESTABLISHED",
             "memory_guard": "CPU_STORAGE_BYTE_BOUNDS",
             "bfloat16": "BF16_STORAGE_WITH_BOUNDED_ROUNDED_ARITHMETIC",
-            "atomics": "DISJOINT_INT32_FLOAT32_ADD_ONLY",
+            "atomics": "DISJOINT_INT32_FLOAT32_OR_VERIFIED_PAIRED_FLOAT32_ADD",
             "device_precision_and_concurrency": "NOT_VALIDATED",
         }
+
+    @contextmanager
+    def observe_zero_outputs(self, declaration: dict[str, Any]) -> Any:
+        if not any(self.kernels[fn] in declaration["triton"]["kernels"]
+                   for fn in self.pair_outputs):
+            yield
+            return
+        import torch
+        from torch.utils._python_dispatch import TorchDispatchMode
+
+        # An empty allocation can coincidentally contain zeros. Require the actual
+        # tensor returned by a zero factory in this operator invocation.
+        zeroed = self.zeroed
+
+        class ObserveZeros(TorchDispatchMode):  # type: ignore[no-untyped-call]
+            def __torch_dispatch__(self, func: Any, types: Any, args: Any = (),
+                                   kwargs: Any = None) -> Any:
+                result = func(*args, **(kwargs or {}))
+                if func in {torch.ops.aten.zeros.default, torch.ops.aten.zeros_like.default}:
+                    zeroed[id(result)] = result
+                return result
+
+        try:
+            with ObserveZeros():  # type: ignore[no-untyped-call]
+                yield
+        finally:
+            zeroed.clear()
 
     def kernel(self, function: Any) -> tuple[str, dict[str, Any]]:
         if self.reference_execution:
@@ -236,6 +349,11 @@ class _InterpreterSession:
             for low, high in self.input_bounds.get(id(self.receipt), []):
                 if ((active >= low) & (active < high)).any():
                     raise TritonContractError("Triton implementations must not mutate their inputs")
+        elif self.paired is not None:
+            # A contribution must not read the evolving output, even through an alias.
+            inputs = self.input_bounds.get(id(self.receipt), [])
+            if not any(((active >= lo) & (active <= hi - width)).all() for lo, hi in inputs):
+                self.paired.valid = False
 
     @contextmanager
     def instrumentation(self) -> Any:
@@ -250,6 +368,7 @@ class _InterpreterSession:
         original_store = runtime.InterpreterBuilder.create_masked_store
         original_grid = runtime.InterpreterBuilder.set_grid_dim
         original_atomic = runtime.InterpreterBuilder.create_atomic_rmw
+        original_lang_core = runtime._patch_lang_core
         original_autotune = Autotuner.run
         session = self
         atomic_targets: dict[int, set[int]] = {}
@@ -292,15 +411,22 @@ class _InterpreterSession:
                 if key not in {"grid", "warmup"} and isinstance(value, (str, bool, int, float)):
                     launch["configuration"][key] = value
             session.receipt["kernel_launches"].append(launch)
-            previous = session.bounds, session.launch
+            previous = session.bounds, session.launch, session.paired
             session.bounds, session.launch = [], launch
             try:
+                output_name = session.pair_outputs.get(function)
+                session.paired = None
+                if output_name is not None:
+                    output = bound.arguments.get(output_name)
+                    session.paired = _PairedAdd.prepare(output, session.zeroed)
                 result = interpret(original_run, function, *args, **kwargs)
+                if session.paired is not None and session.paired.repeated:
+                    session.paired.verify(launch)
                 launch["completed"] = True
                 return result
             finally:
                 atomic_targets.pop(id(launch), None)
-                session.bounds, session.launch = previous
+                session.bounds, session.launch, session.paired = previous
 
         def device_call(function: Any, *args: Any, **kwargs: Any) -> Any:
             builtin = session.builtin_helpers.get(id(function))
@@ -342,7 +468,34 @@ class _InterpreterSession:
         def store(builder: Any, pointers: Any, value: Any, mask: Any,
                   *args: Any, **kwargs: Any) -> Any:
             session.memory_access(pointers, mask, store=True)
+            if session.paired is not None:
+                session.paired.valid = False
             return original_store(builder, pointers, value, mask, *args, **kwargs)
+
+        def patch_lang_core(lang: Any, scope: Any) -> None:
+            import numpy as np
+
+            original_lang_core(lang, scope)
+            original_range = lang.range
+
+            def scalar(value: Any) -> Any:
+                if not isinstance(value, lang.tensor):
+                    return value
+                # Triton 3.6 stores grid scalars in one-element arrays. NumPy 2.4
+                # rejects int(array), even for these scalar tensor handles.
+                data = value.handle.data
+                if (value.type.is_block() or value.dtype != lang.int32
+                        or data.dtype != np.int32 or data.size != 1):
+                    raise OperatorCoverageIncomplete("tl.range requires scalar int32 bounds")
+                return data.item()
+
+            def runtime_range(arg1: Any, arg2: Any = None, step: Any = None, **kw: Any) -> Any:
+                stride = scalar(step)
+                if isinstance(step, lang.tensor) and stride <= 0:
+                    raise OperatorCoverageIncomplete("tl.range requires positive runtime steps")
+                return original_range(scalar(arg1), scalar(arg2), stride, **kw)
+
+            scope.set_attr(lang, "range", runtime_range)
 
         def grid(builder: Any, *dimensions: Any) -> Any:
             if session.launch is not None:
@@ -368,7 +521,16 @@ class _InterpreterSession:
             active = addresses[masks.astype(bool)]
             targets = {int(address) for address in active.flat}
             previous = atomic_targets[id(session.launch)]
-            if len(targets) != active.size or previous.intersection(targets):
+            pair = session.paired
+            if pair is not None:
+                pair.valid = (pair.valid and operation == ir.ATOMIC_OP.FADD
+                              and scope == ir.MEM_SYNC_SCOPE.GPU and addresses.size == 1
+                              # Comparison handles can retain the operand's Triton dtype.
+                              and masks.dtype == np.bool_
+                              and active.size == 1 and value.data.size == 1
+                              and pair.record(int(active.item()), float(value.data.item())))
+            if (len(targets) != active.size
+                    or previous.intersection(targets) and (pair is None or not pair.valid)):
                 raise OperatorCoverageIncomplete(
                     "Triton atomic_add repeated output addresses require concurrency validation")
             if len(previous) + len(targets) > 65536:
@@ -411,6 +573,7 @@ class _InterpreterSession:
                 (runtime.InterpretedFunction, "run", run),
                 (runtime.InterpretedFunction, "__call__", device_call),
                 (runtime.GridExecutor, "_init_args_hst", init_args),
+                (runtime, "_patch_lang_core", patch_lang_core),
                 (runtime.InterpreterBuilder, "create_masked_load", load),
                 (runtime.InterpreterBuilder, "create_masked_store", store),
                 (runtime.InterpreterBuilder, "set_grid_dim", grid),
@@ -491,7 +654,8 @@ def build_triton_operator(name: str, declaration: dict[str, Any], implementation
         previous = session.receipt
         session.receipt = receipt
         try:
-            result = implementation(*actual_inputs)
+            with session.observe_zero_outputs(declaration):
+                result = implementation(*actual_inputs)
             for value, (before, state) in zip(actual_inputs, snapshots, strict=True):
                 if _input_state(value) != state or not torch.equal(_storage_bytes(value), before):
                     raise TritonContractError("Triton implementations must not mutate their inputs")
