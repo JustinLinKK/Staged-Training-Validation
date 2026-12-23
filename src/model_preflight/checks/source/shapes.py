@@ -1406,6 +1406,8 @@ class Interpreter:
                 else:
                     args.append(self.expr(argument, env))
             kwargs = {k.arg: self.expr(k.value, env) for k in node.keywords if k.arg}
+            if len(kwargs) != sum(keyword.arg is not None for keyword in node.keywords):
+                raise Unsupported("duplicate keyword arguments")
             for keyword in node.keywords:
                 if keyword.arg is None:
                     expanded = self.expr(keyword.value, env)
@@ -2120,6 +2122,16 @@ class Interpreter:
                 return Tensor(unfold_output)
             if name in {"torch.flatten", "torch.reshape"}:
                 return self.tensor_method(args[0], name.split('.')[-1], args[1:], kw, line)
+            if name in {"torch.flip", "torch.roll"}:
+                names = ["input", "dims"] if name == "torch.flip" else ["input", "shifts", "dims"]
+                if (len(args) > len(names) or kw.keys() - set(names)
+                        or set(names[:len(args)]) & kw.keys()):
+                    raise Unsupported(f"{name} arguments")
+                options = dict(zip(names, args, strict=False)) | kw
+                tensor = options.pop("input", None)
+                if not isinstance(tensor, Tensor):
+                    raise Unsupported(f"{name} requires a tensor input")
+                return self.tensor_method(tensor, name.removeprefix("torch."), [], options, line)
             if name in {"torch.mean", "torch.sum", "torch.amax", "torch.amin",
                         "torch.logsumexp", "torch.topk"}:
                 return self.tensor_method(args[0], name.split('.')[-1], args[1:], kw, line)
@@ -2198,6 +2210,15 @@ class Interpreter:
                 if not args or not isinstance(args[0], Tensor):
                     raise Unsupported(f"{name} requires a tensor input")
                 return self.tensor_method(args[0], name.removeprefix("torch."), args[1:], kw, line)
+            if name in {"torch.sin", "torch.cos", "torch.log1p", "torch.erf", "torch.rsqrt",
+                        "torch.exp2", "torch.sinh", "torch.atan", "torch.cosh", "torch.expm1",
+                        "torch.asinh", "torch.log2", "torch.neg"}:
+                if len(args) > 1 or kw.keys() - {"input"} or args and kw:
+                    raise Unsupported(f"{name} arguments")
+                tensor = args[0] if args else kw.get("input")
+                if not isinstance(tensor, Tensor):
+                    raise Unsupported(f"{name} requires a tensor input")
+                return self.tensor_method(tensor, name.removeprefix("torch."), [], {}, line)
             if name == "torch.nn.functional.log_softmax":
                 names = ["input", "dim", "_stacklevel", "dtype"]
                 if (len(args) > len(names) or kw.keys() - set(names)
@@ -2228,6 +2249,30 @@ class Interpreter:
                                      line)
                 if options.get("weight") is not None or options.get("bias") is not None:
                     raise Unsupported("layer_norm affine dtype requires further analysis")
+                return Tensor(tensor.shape, floating=True)
+            if name in {"torch.nn.functional.leaky_relu", "torch.nn.functional.elu",
+                        "torch.nn.functional.hardswish", "torch.nn.functional.mish",
+                        "torch.nn.functional.relu6", "torch.nn.functional.softsign"}:
+                names = ["input"]
+                if name == "torch.nn.functional.leaky_relu":
+                    names.append("negative_slope")
+                elif name == "torch.nn.functional.elu":
+                    names.append("alpha")
+                if name != "torch.nn.functional.softsign":
+                    names.append("inplace")
+                if (len(args) > len(names) or kw.keys() - set(names)
+                        or set(names[:len(args)]) & kw.keys()):
+                    raise Unsupported(f"{name} arguments")
+                options = dict(zip(names, args, strict=False)) | kw
+                tensor = options.get("input")
+                if not isinstance(tensor, Tensor) or tensor.floating is not True:
+                    raise Unsupported(f"{name} requires known floating dtype")
+                if options.get("inplace", False) is not False:
+                    raise Unsupported("inplace activation requires alias analysis")
+                if any(type(options[key]) not in {int, float}
+                       or abs(options[key]) > 10**100 or not math.isfinite(options[key])
+                       for key in ("negative_slope", "alpha") if key in options):
+                    raise Unsupported(f"{name} scalar arguments")
                 return Tensor(tensor.shape, floating=True)
             if name in {"torch.nan_to_num", "torch.relu", "torch.sigmoid", "torch.softmax",
                         "torch.abs", "torch.square", "torch.round", "torch.sqrt", "torch.exp",
@@ -2577,7 +2622,8 @@ class Interpreter:
             if args or kw.keys() - {"memory_format"}:
                 raise Unsupported("tensor dtype conversion arguments")
             return Tensor(shape, floating=method in {"float", "half", "double", "bfloat16"})
-        if method in {"sin", "sqrt"}:
+        if method in {"sin", "cos", "sqrt", "tanh", "log1p", "expm1", "erf", "rsqrt", "exp",
+                      "exp2", "sinh", "asinh", "atan", "log2", "neg", "cosh"}:
             if args or kw:
                 raise Unsupported(f"{method} arguments")
             if value.floating is not True:
@@ -2709,6 +2755,31 @@ class Interpreter:
                 raise ShapeError("SHP004", "topk exceeds selected dimension", line)
             output[dim] = size
             return Reduction(Tensor(tuple(output)))
+        if method in {"flip", "roll"}:
+            names = ["dims"] if method == "flip" else ["shifts", "dims"]
+            if method == "flip" and args and not kw:
+                args = [args[0] if len(args) == 1 and isinstance(args[0], (list, tuple)) else args]
+            if (len(args) > len(names) or kw.keys() - set(names)
+                    or set(names[:len(args)]) & kw.keys()):
+                raise Unsupported(f"{method} arguments")
+            options = dict(zip(names, args, strict=False)) | kw
+            dims = options.get("dims", () if method == "roll" else None)
+            if method == "roll":
+                shifts = options.get("shifts")
+                shifts = [shifts] if type(shifts) is int else shifts
+                dims = [] if dims is None else [dims] if type(dims) is int else dims
+                if (not isinstance(shifts, (list, tuple)) or not shifts
+                        or any(type(shift) is not int or not -(2**63) <= shift < 2**63
+                               for shift in shifts)
+                        or not isinstance(dims, (list, tuple))
+                        or len(shifts) != (len(dims) or 1)):
+                    raise Unsupported("roll shifts and dimensions")
+            rank = max(1, len(shape)) if method == "flip" else len(shape)
+            if (not isinstance(dims, (list, tuple))
+                    or any(type(dim) is not int or not -rank <= dim < rank for dim in dims)
+                    or method == "flip" and len({dim % rank for dim in dims}) != len(dims)):
+                raise Unsupported(f"{method} axes")
+            return Tensor(shape, floating=value.floating)
         if method == "flatten":
             start = kw.get("start_dim", args[0] if args else 0) % len(shape)
             end = kw.get("end_dim", args[1] if len(args) > 1 else -1) % len(shape)

@@ -92,10 +92,89 @@ def test_disjoint_atomic_addresses_are_checked_for_every_launched_program(dtype)
     assert before == ("torch" in sys.modules, "triton" in sys.modules)
 
 
-def test_sampled_program_ids_cannot_establish_disjoint_atomic_coverage():
+def test_small_atomic_grid_checks_interior_programs_and_masked_tail():
     result = analyze(size=21)
+    assert not result["diagnostics"]
+    assert result["kernels"][0]["program_ids_sampled"] == [[0], [1], [2]]
+    assert result["kernels"][0]["atomic_add"]["active_addresses"] == 21
+    interior = SOURCE.replace("Y + offsets", "Y + offsets + (tl.program_id(0) % 2) * 32")
+    assert any(d.code == "TRITON005" for d in analyze(interior, size=21)["diagnostics"])
+
+
+def test_sampled_program_ids_cannot_establish_disjoint_atomic_coverage():
+    result = analyze(size=513)
     assert any("every launched program" in item.message for item in result["diagnostics"])
     assert all(item.classification == Classification.INCONCLUSIVE for item in result["diagnostics"])
+
+
+PAIRED = SOURCE.replace(
+    "tl.atomic_add(Y + offsets, values, offsets < N)",
+    "tl.atomic_add(Y + tl.program_id(0) // 2, tl.sum(values, 0))",
+).replace("torch.zeros((x.numel(),)", "torch.zeros((2,)")
+
+
+@pytest.mark.parametrize("mask", [
+    "", ", mask=tl.program_id(0) < N", ", tl.program_id(0) >= 0",
+    ", mask=tl.program_id(0) // 2 < tl.num_programs(axis=0) // 2",
+    ", mask=tl.num_programs(2) == 1",
+])
+def test_two_scalar_writers_require_an_active_order_check(mask):
+    result = analyze(PAIRED.replace("tl.sum(values, 0))", f"tl.sum(values, 0){mask})"), size=32)
+    assert result["diagnostics"] == []
+    receipt = result["kernels"][0]["atomic_add"]
+    assert receipt["active_addresses"] == 2
+    assert receipt["updates_per_address"] == 2
+    assert receipt["order_check"] == "REQUIRES_ACTIVE_VALIDATION"
+    assert receipt["gpu_concurrency"] == "NOT_VALIDATED"
+
+
+def test_offset_first_atomic_retains_output_read_guard():
+    source = PAIRED.replace("Y + tl.program_id(0) // 2", "tl.program_id(0) // 2 + Y")
+    assert analyze(source, size=32)["kernels"][0]["atomic_add"]["updates_per_address"] == 2
+    reads_output = source.replace("tl.sum(values, 0)", "tl.load(Y)")
+    assert analyze(reads_output, size=32)["kernels"][0]["status"] == "UNKNOWN"
+
+
+def test_three_scalar_writers_require_an_active_order_check():
+    source = PAIRED.replace("// 2", "// 3").replace(
+        "tl.sum(values, 0))", "tl.sum(values, 0), sem='relaxed', scope='gpu')")
+    result = analyze(source, size=48)
+    assert not result["diagnostics"]
+    receipt = result["kernels"][0]["atomic_add"]
+    assert receipt["updates_per_address"] == 3
+    assert receipt["order_check"] == "REQUIRES_ACTIVE_VALIDATION"
+    assert analyze(source.replace("// 3", "// 4"), size=64)["diagnostics"]
+
+
+@pytest.mark.parametrize("before,after", [
+    ("torch.zeros", "torch.empty"), ("torch.zeros", "torch.ones"),
+    ("tl.atomic_add", "old = tl.atomic_add"),
+    ("tl.sum(values, 0))", "tl.sum(values, 0), scope='cta')"),
+    ("tl.sum(values, 0))", "tl.sum(values, 0), mask=tl.program_id(0) < 2)"),
+    ("tl.sum(values, 0)", "tl.load(Y)"), ("// 2", "// 3"),
+])
+def test_unproven_repeated_atomic_coverage_remains_unknown(before, after):
+    result = analyze(PAIRED.replace(before, after), size=32)
+    assert result["kernels"][0]["status"] == "UNKNOWN"
+    assert any("repeated addresses" in item.message for item in result["diagnostics"])
+
+
+@pytest.mark.parametrize("mask", [
+    "1", "True", "tl.load(X) > 0", "tl.num_programs(tl.program_id(0)) > 0",
+    "tl.num_programs(0, axis=0) > 0", "tl.num_programs(axis=0, axis=1) > 0",
+    "tl.program_id(0) < tl.num_programs(0) - 1",
+])
+def test_unresolved_or_nonboolean_shared_masks_remain_unknown(mask):
+    source = PAIRED.replace("tl.sum(values, 0))", f"tl.sum(values, 0), mask={mask})")
+    assert analyze(source, size=32)["kernels"][0]["status"] == "UNKNOWN"
+
+
+def test_grid_extent_resolves_in_declared_helpers_and_preserves_bounds_checks():
+    source = SOURCE.replace("Y + offsets", "Y + offsets + count()")
+    source += "\n@triton.jit\ndef count():\n    return tl.num_programs(0)\n"
+    assert any(d.code == "TRITON005" for d in analyze(source, helpers=("count",))["diagnostics"])
+    invalid = SOURCE.replace("Y + offsets", "Y + offsets + tl.num_programs(3)")
+    assert any(d.code == "TRITON001" for d in analyze(invalid)["diagnostics"])
 
 
 @pytest.mark.parametrize("replacement", ["Y + offsets % 8", "Y + offsets * 0"])

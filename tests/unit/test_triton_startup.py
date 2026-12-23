@@ -40,6 +40,7 @@ def manifest_for(tmp_path, kind="triton", change=None):
     ("pytorch", "device_helper", "PASS_WITH_RISK"),
     ("triton", "builtin_helpers", "PASS_WITH_RISK"),
     ("pytorch", "builtin_helpers", "PASS_WITH_RISK"),
+    ("pytorch", "paired_add", "PASS_WITH_RISK"),
     ("triton", "forged_builtin", "PASS_INCONCLUSIVE"),
     ("triton", "wrong_output", "FAIL"),
     ("pytorch", "wrong_output", "FAIL"),
@@ -52,6 +53,14 @@ def manifest_for(tmp_path, kind="triton", change=None):
 ])
 def test_public_runner(tmp_path, kind, case, expected):
     changes = {
+        "paired_add": lambda source: source.replace(
+            "tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)",
+            "tl.arange(0, BLOCK)\n    row = tl.program_id(0) // 2",
+        ).replace("X + offsets, offsets < N", "X + row + offsets, offsets == 0").replace(
+            "tl.store(Y + offsets, values * 2, offsets < N)",
+            "tl.atomic_add(Y + row, tl.sum(values, 0))",
+        ).replace("torch.empty_like", "torch.zeros_like").replace(
+            "triton.cdiv(x.numel(), 32)", "2 * x.numel()"),
         "device_helper": lambda source: source.replace("values * 2", "scale_values(values)")
         + "\n\n@triton.jit\ndef scale_values(values):\n    return values * 2\n",
         "builtin_helpers": lambda source: source.replace(
@@ -72,6 +81,8 @@ def test_public_runner(tmp_path, kind, case, expected):
             "    scale_kernel[(1,)](x, output, 17, BLOCK=24)\n    return output"),
     }
     manifest = manifest_for(tmp_path, kind, changes.get(case))
+    if case == "paired_add":
+        manifest["submission"]["operators"]["scale"]["inputs"][0]["shape"] = [17]
     if case == "device_helper":
         manifest["submission"]["operators"]["scale"]["triton"]["kernels"].append(
             "candidate:scale_values")
@@ -98,13 +109,18 @@ def test_public_runner(tmp_path, kind, case, expected):
             "SKIPPED")
     if case == "forged_builtin":
         assert any("undeclared Triton kernel" in item.message for item in report.diagnostics)
-    if case in {"valid", "device_helper", "builtin_helpers", "bfloat16_scale"}:
+    if case in {"valid", "device_helper", "builtin_helpers", "bfloat16_scale", "paired_add"}:
         startup = next(stage for stage in report.stages if stage.name == "startup")
         assert startup.evidence["cuda_initialized"] is False
         assert startup.evidence["pipeline_complete"] is True
         receipts = startup.evidence["operators"]
         assert all(item["output_comparison"] == "MATCH" for item in receipts)
         assert any(item["gradient_comparisons"] == [0] for item in receipts)
+        if case == "paired_add":
+            source = next(stage for stage in report.stages if stage.name == "static_source")
+            assert source.evidence["triton"]["kernels"][0]["status"] == "PASS"
+            assert all(launch["paired_atomic_add"]["cpu_orders"] == "BOTH_BITWISE_MATCH"
+                       for item in receipts for launch in item["kernel_launches"])
         if case == "builtin_helpers":
             calls = [call for receipt in receipts for call in receipt["builtin_helper_calls"]]
             assert {call["helper"] for call in calls} == {

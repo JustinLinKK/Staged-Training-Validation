@@ -25,6 +25,16 @@ def _double_kernel(X, Y, N, STRIDE: tl.constexpr, BLOCK: tl.constexpr):
     tl.store(Y + offsets, values * 2, offsets < N)
 
 
+def _grid_stride_kernel(X, Y, N, STRIDE: tl.constexpr, BLOCK: tl.constexpr):
+    for i in tl.range(tl.program_id(0), N, step=tl.num_programs(0)):
+        tl.store(Y + i, tl.load(X + i * STRIDE) * 2)
+
+
+def _vector_range_kernel(X, Y, N, STRIDE: tl.constexpr, BLOCK: tl.constexpr):
+    for i in tl.range(tl.arange(0, 1), N):
+        tl.store(Y + i, tl.load(X + i * STRIDE) * 2)
+
+
 def _double_device(values):
     return values * 2
 
@@ -114,6 +124,25 @@ def setup_operator(declaration, kernel=None, reference=lambda value: value * 2,
     evidence = {}
     operators = build_operators({"custom": declaration}, functions, evidence, mode="cpu_reference")
     return operators["custom"], functions, evidence
+
+
+def test_grid_stride_range_accepts_only_integer_scalars_and_restores_interpreter(declaration):
+    original = tl.range
+    value = torch.arange(19, dtype=torch.float32)
+    operation, functions, evidence = setup_operator(
+        declaration, kernel=triton.jit(_grid_stride_kernel))
+    with triton_operator_context({"custom": declaration}, functions, evidence):
+        torch.testing.assert_close(operation(value), value * 2)
+        finish_operator_checks({"custom": declaration}, evidence)
+    assert tl.range is original
+    operation, functions, evidence = setup_operator(
+        declaration, kernel=triton.jit(_vector_range_kernel))
+    with (
+        triton_operator_context({"custom": declaration}, functions, evidence),
+        pytest.raises(OperatorCoverageIncomplete, match="range"),
+    ):
+        operation(value)
+    assert tl.range is original
 
 
 def test_masked_tail_preserves_strided_input_storage_and_original_backward(declaration):

@@ -9,6 +9,9 @@
 - Interpret bounded BF16 storage, rounded arithmetic and FP32-accumulating dot products, plus
   disjoint int32/float32 atomic addition. Native GPU numerics and concurrency remain unverified.
 - Document the preparation evidence MLE Agent must supply without extending the request deadline.
+- Resolve more floating PyTorch activations, loop bounds and launch-grid expressions.
+- Check independent scalar FP32 atomic sums with two or three writers per output in
+  every addition order on CPU. Order-sensitive sums remain inconclusive.
 
 ## 0.4.0 - 2026-12-19
 

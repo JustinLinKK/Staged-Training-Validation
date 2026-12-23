@@ -17,8 +17,9 @@ from model_preflight.checks.source.triton import (
 from model_preflight.core.enums import Classification
 
 
-def evaluate(source, *, env=None, globals_=None, program=None, budget=None):
+def evaluate(source, *, env=None, globals_=None, program=None, grid=None, budget=None):
     evaluator = _Evaluator(globals_ or {}, program=program, budget=budget)
+    evaluator.grid = grid
     evaluator.env.update(env or {})
     evaluator.statements(ast.parse(source).body)
     return evaluator
@@ -56,8 +57,10 @@ def test_return_stops_loop_and_does_not_execute_else():
     assert raised.value.value == 0
 
 
-def test_kernel_range_index_stays_a_runtime_int32_block():
-    evaluator = evaluate("for i in range(3):\n    seen = i", program=(0, 0, 0),
+@pytest.mark.parametrize("iterator", ["range(3)", "tl.range(3)", "tl.range(0, 3, step=1)"])
+def test_kernel_range_index_stays_a_runtime_int32_block(iterator):
+    evaluator = evaluate(f"for i in {iterator}:\n    seen = i", program=(0, 0, 0),
+                         globals_={"tl": _Ref("triton.language")},
                          env={"seen": _Block((), (0,), "int32")})
     assert evaluator.env["seen"] == _Block((), (2,), "int32")
     assert "i" not in evaluator.env
@@ -113,6 +116,51 @@ def test_even_resolved_runtime_integer_bounds_are_not_constexpr():
         evaluate("for i in range(n):\n    pass", env={"n": _Block((), (2,), "int32")})
 
 
+@pytest.mark.parametrize("bounds,last", [
+    ("tl.program_id(2), 6, tl.num_programs(2)", 4),
+    ("arg1=tl.program_id(axis=2), arg2=6, step=tl.num_programs(axis=2)", 4),
+    ("tl.num_programs(2)", 2), ("0, 5, tl.program_id(2)", 4),
+    ("5, tl.program_id(2), -2", 3), ("tl.num_programs(2), tl.program_id(2)", 0),
+])
+def test_grid_intrinsic_loop_bounds_preserve_runtime_induction(bounds, last):
+    evaluator = evaluate(f"for i in tl.range({bounds}):\n    seen = i",
+                         program=(0, 0, 1), grid=(1, 1, 3),
+                         env={"seen": _Block((), (0,), "int32")},
+                         globals_={"tl": _Ref("triton.language")})
+    assert evaluator.env["seen"] == _Block((), (last,), "int32")
+    assert "i" not in evaluator.env
+
+
+@pytest.mark.parametrize("iterator", [
+    "tl.range(runtime, 3)", "tl.range(0, 3, runtime)",
+    "tl.range(tl.program_id(2) + 1, 3)", "tl.range(0, 3, -tl.num_programs(2))",
+    "tl.range(0, 3, tl.program_id(2))", "tl.static_range(tl.program_id(2), 3)",
+    "tl.static_range(0, 3, tl.num_programs(2))",
+    "range(tl.program_id(2), 3)", "range(0, 3, tl.num_programs(2))",
+])
+def test_opaque_runtime_and_static_grid_bounds_remain_unknown(iterator):
+    with pytest.raises(_Unknown):
+        evaluate(f"for i in {iterator}:\n    pass", program=(0, 0, 0), grid=(1, 1, 1),
+                 env={"runtime": _Block((), (1,), "int32")},
+                 globals_={"tl": _Ref("triton.language")})
+
+
+def test_unresolved_grid_loop_bound_remains_unknown():
+    with pytest.raises(_Unknown):
+        evaluate("for i in tl.range(tl.num_programs(2)):\n    pass", program=(0, 0, 0),
+                 globals_={"tl": _Ref("triton.language")})
+
+
+@pytest.mark.parametrize("bound,message", [
+    ("tl.program_id(2), 2147483647, tl.num_programs(2)", "induction overflow"),
+    ("tl.program_id(2), 10001", "budget"),
+])
+def test_grid_loop_bounds_preserve_overflow_and_expression_budget(bound, message):
+    with pytest.raises(_Unknown, match=message):
+        evaluate(f"for i in tl.range({bound}):\n    pass", program=(0, 0, 1),
+                 grid=(1, 1, 2147483647), globals_={"tl": _Ref("triton.language")})
+
+
 @pytest.mark.parametrize("source", [
     "for i in range(10001):\n    pass",
     "for i in range(100):\n    for j in range(100):\n        pass",
@@ -140,30 +188,171 @@ def test_shadowed_range_is_not_treated_as_builtin():
         evaluate("for i in range(2):\n    pass", globals_={"range": _Ref("candidate.range")})
 
 
-def test_constant_language_cdiv_resolves_loop_bound():
-    evaluator = evaluate("for i in range(tl.cdiv(33, 16)):\n    pass",
+@pytest.mark.parametrize("arguments", ["33, 16", "33, div=16", "x=33, div=16", "div=16, x=33"])
+def test_constant_language_cdiv_resolves_loop_bound(arguments):
+    evaluator = evaluate(f"for i in range(tl.cdiv({arguments})):\n    pass",
                          globals_={"tl": _Ref("triton.language")})
     assert evaluator.env["i"] == 2
 
 
 @pytest.mark.parametrize("divisor", ["0", "-2"])
-def test_nonpositive_cdiv_divisors_remain_unknown(divisor):
+@pytest.mark.parametrize("arguments", ["33, {divisor}", "33, div={divisor}", "x=33, div={divisor}"])
+def test_nonpositive_cdiv_divisors_remain_unknown(divisor, arguments):
     with pytest.raises(_Unknown):
-        evaluate(f"for i in range(tl.cdiv(33, {divisor})):\n    pass",
+        evaluate(f"for i in range(tl.cdiv({arguments.format(divisor=divisor)})):\n    pass",
                  globals_={"tl": _Ref("triton.language")})
 
 
-def test_language_cdiv_does_not_launder_runtime_integer_into_constexpr():
+@pytest.mark.parametrize("arguments", ["n, 16", "n, div=16", "x=n, div=16", "x=33, div=n"])
+@pytest.mark.parametrize("values", [(33,), None])
+def test_language_cdiv_does_not_launder_runtime_integer_into_constexpr(arguments, values):
     with pytest.raises(_Unknown, match="compile-time"):
-        evaluate("for i in range(tl.cdiv(n, 16)):\n    pass",
-                 env={"n": _Block((), (33,), "int32")},
+        evaluate(f"for i in range(tl.cdiv({arguments})):\n    pass",
+                 env={"n": _Block((), values, "int32")},
                  globals_={"tl": _Ref("triton.language")})
 
 
-def test_shadowed_language_cdiv_is_not_treated_as_triton():
+@pytest.mark.parametrize("arguments", [
+    "", "33", "x=33", "div=16", "33, 16, 1", "33, 16, div=16", "33, x=33, div=16",
+    "x=33, x=34, div=16", "x=33, div=16, div=16", "x=33, divisor=16", "x=33, div=16, extra=1",
+    "x=33, **options", "x=missing, div=16", "x=33.0, div=16", "x=33, div=16.0",
+    "x=True, div=16", "x=33, div=True",
+])
+def test_language_cdiv_invalid_or_unresolved_arguments_remain_unknown(arguments):
+    with pytest.raises(_Unknown):
+        evaluate(f"for i in range(tl.cdiv({arguments})):\n    pass",
+                 globals_={"tl": _Ref("triton.language")})
+
+
+@pytest.mark.parametrize("scope", ["local", "global"])
+@pytest.mark.parametrize("arguments", ["33, 16", "33, div=16", "x=33, div=16"])
+def test_shadowed_language_cdiv_is_not_treated_as_triton(scope, arguments):
+    options = {"env" if scope == "local" else "globals_": {"tl": _Ref("candidate")}}
     with pytest.raises(_Unknown, match="outside static coverage"):
-        evaluate("for i in range(tl.cdiv(33, 16)):\n    pass",
-                 globals_={"tl": _Ref("candidate")})
+        evaluate(f"for i in range(tl.cdiv({arguments})):\n    pass", **options)
+
+
+@pytest.mark.parametrize("bounds,expected,last", [
+    ("0", 0, -1), ("4", 6, 3), ("2, 5", 9, 4), ("5, -1, -2", 9, 1),
+    ("2147483647, 2147483649", 4294967295, 2147483648),
+])
+def test_static_range_unrolls_constexpr_scalars_in_the_kernel_scope(bounds, expected, last):
+    evaluator = evaluate(f"total = 0\ni = -1\nfor i in tl.static_range({bounds}):\n    total += i",
+                         program=(0, 0, 0), globals_={"tl": _Ref("triton.language")})
+    assert evaluator.env["total"] == expected
+    assert evaluator.env["i"] == last
+
+
+def test_static_range_indices_support_nested_constexpr_bounds_and_block_shapes():
+    evaluator = evaluate("""
+total = 0
+for i in tl.static_range(2):
+    for j in tl.static_range(i + 1):
+        total += j
+    block = tl.arange(0, 16 * (i + 1))
+""", program=(0, 0, 0), globals_={"tl": _Ref("triton.language")})
+    assert evaluator.env["total"] == 1
+    assert evaluator.env["block"].shape == (32,)
+    assert evaluator.env["i"] == evaluator.env["j"] == 1
+
+
+def test_static_range_empty_body_does_not_create_a_binding():
+    evaluator = evaluate("for i in tl.static_range(0):\n    unsupported()",
+                         program=(0, 0, 0), globals_={"tl": _Ref("triton.language")})
+    assert "i" not in evaluator.env
+
+
+@pytest.mark.parametrize("source", [
+    "for i in tl.static_range(n):\n    pass",
+    "for i in tl.static_range(known):\n    pass",
+    "for i in tl.static_range(1.0):\n    pass",
+    "for i in tl.static_range(True):\n    pass",
+    "for i in tl.static_range(0, 2, 0):\n    pass",
+    "for i in tl.static_range(2, step=0):\n    pass",
+    "for i in tl.static_range():\n    pass",
+    "for i in tl.static_range(1, 2, 3, 4):\n    pass",
+    "for i, j in tl.static_range(2):\n    pass",
+    "for i in tl.static_range(2):\n    break",
+    "for i in tl.static_range(2):\n    continue",
+    "for i in tl.static_range(2):\n    return i",
+    "for i in tl.static_range(2):\n    pass\nelse:\n    pass",
+])
+def test_static_range_invalid_or_unresolved_constructs_remain_unknown(source):
+    with pytest.raises(_Unknown):
+        evaluate(source, program=(0, 0, 0),
+                 env={"n": _Block((), None, "int32"), "known": _Block((), (2,), "int32")},
+                 globals_={"tl": _Ref("triton.language")})
+
+
+@pytest.mark.parametrize("source,budget", [
+    ("for i in tl.static_range(10001):\n    pass", [0]),
+    ("for i in tl.static_range(100):\n    for j in tl.static_range(100):\n        pass", [0]),
+    ("for i in tl.static_range(2):\n    pass", [9996]),
+])
+def test_static_range_preserves_the_shared_iteration_budget(source, budget):
+    with pytest.raises(_Unknown, match="budget"):
+        evaluate(source, program=(0, 0, 0), budget=budget,
+                 globals_={"tl": _Ref("triton.language")})
+
+
+@pytest.mark.parametrize("scope", ["local", "global"])
+@pytest.mark.parametrize("iterator", ["tl.range", "tl.static_range"])
+def test_shadowed_static_range_is_not_treated_as_triton(scope, iterator):
+    options = {"env" if scope == "local" else "globals_": {"tl": _Ref("candidate")}}
+    with pytest.raises(_Unknown, match="constant range"):
+        evaluate(f"for i in {iterator}(2):\n    pass", program=(0, 0, 0), **options)
+
+
+@pytest.mark.parametrize("iterator", ["tl.range", "tl.static_range"])
+def test_static_range_cannot_execute_in_a_host_wrapper(iterator):
+    with pytest.raises(_Unknown, match="Triton kernel"):
+        evaluate(f"for i in {iterator}(2):\n    pass",
+                 globals_={"tl": _Ref("triton.language")})
+
+
+@pytest.mark.parametrize("iterator", ["tl.range", "tl.static_range"])
+@pytest.mark.parametrize("bounds", [
+    "arg2=3", "2, arg1=3", "0, 3, 1, step=2", "3, step=0",
+    "3, unsupported_hint=1", "3, **options", "runtime", "arg1=runtime", "arg1=missing",
+])
+def test_language_range_keywords_require_unique_resolved_bounds(iterator, bounds):
+    with pytest.raises(_Unknown):
+        evaluate(f"for i in {iterator}({bounds}):\n    pass", program=(0, 0, 0),
+                 globals_={"tl": _Ref("triton.language")},
+                 env={"runtime": _Block((), (3,), "int32")})
+
+
+def test_static_range_keywords_retain_constexpr_and_negative_step_semantics():
+    evaluator = evaluate("""
+total = 0
+for i in tl.static_range(arg1=5, arg2=-1, step=-2):
+    total += i
+""", program=(0, 0, 0), globals_={"tl": _Ref("triton.language")})
+    assert evaluator.env["total"] == 9
+    assert evaluator.env["i"] == 1
+
+
+@pytest.mark.parametrize("hint", [
+    "num_stages=-1", "num_stages=2147483648", "num_stages=True", "num_stages=2.0",
+    "num_stages=runtime", "loop_unroll_factor=-1", "loop_unroll_factor=2147483648",
+    "loop_unroll_factor=False", "loop_unroll_factor=runtime", "flatten=0", "flatten=runtime",
+    "disallow_acc_multi_buffer=1", "disable_licm='yes'", "num_stages=None",
+    "warp_specialize=False", "num_stages=2, num_stages=3",
+    "num_stages=tl.program_id(0)",
+])
+def test_range_hints_fail_closed_for_invalid_or_unresolved_values(hint):
+    with pytest.raises(_Unknown):
+        evaluate(f"for i in tl.range(3, {hint}):\n    pass", program=(0, 0, 0),
+                 globals_={"tl": _Ref("triton.language")},
+                 env={"runtime": _Block((), (2,), "int32")})
+
+
+@pytest.mark.parametrize("hint", ["num_stages=2", "loop_unroll_factor=2", "flatten=False",
+                                  "disallow_acc_multi_buffer=True", "disable_licm=True"])
+def test_static_range_rejects_runtime_loop_hints(hint):
+    with pytest.raises(_Unknown):
+        evaluate(f"for i in tl.static_range(3, {hint}):\n    pass", program=(0, 0, 0),
+                 globals_={"tl": _Ref("triton.language")})
 
 
 SOURCE = '''
@@ -209,18 +398,64 @@ def analyze(source=SOURCE):
     })
 
 
-def test_two_tile_matmul_loop_resolves_with_bounded_accumulation():
-    result = analyze()
+@pytest.mark.parametrize("iterator", [
+    "range(tl.cdiv(K, B))", "tl.static_range(tl.cdiv(K, B))", "tl.range(tl.cdiv(K, B))",
+    "tl.range(0, tl.cdiv(K, B), step=1)", "tl.static_range(0, tl.cdiv(K, B), step=1)",
+    "tl.static_range(arg1=tl.cdiv(K, B))",
+    "tl.range(tl.cdiv(x=K, div=B))", "tl.range(0, tl.cdiv(K, div=B), num_stages=2)",
+    "tl.static_range(tl.cdiv(div=B, x=K))", "range(tl.cdiv(K, div=B))",
+    "tl.range(tl.program_id(2), tl.cdiv(K, B))",
+    "tl.range(0, tl.cdiv(K, B), tl.num_programs(2))",
+    "tl.range(tl.program_id(2), tl.cdiv(K, B), step=tl.num_programs(2), num_stages=2)",
+    "tl.range(tl.program_id(axis=2), tl.cdiv(K, div=B), step=tl.num_programs(axis=2))",
+])
+def test_two_tile_matmul_loop_resolves_with_bounded_accumulation(iterator):
+    result = analyze(SOURCE.replace("range(tl.cdiv(K, B))", iterator))
     assert result["diagnostics"] == []
     assert result["kernels"][0]["status"] == "PASS"
     assert result["memory_safety"] == "NOT_ESTABLISHED"
     assert result["gpu_execution"] is False
 
 
-def test_later_loop_iteration_retains_proven_out_of_bounds_failure():
-    result = analyze(SOURCE.replace("range(tl.cdiv(K, B))", "range(3)"))
+@pytest.mark.parametrize("hints", [
+    "num_stages=2", "loop_unroll_factor=2", "flatten=False",
+    "disallow_acc_multi_buffer=True, disable_licm=True",
+    "num_stages=0, loop_unroll_factor=1, flatten=True",
+])
+def test_range_hints_preserve_matmul_shape_and_runtime_induction(hints):
+    source = SOURCE.replace("range(tl.cdiv(K, B))", f"tl.range(tl.cdiv(K, B), {hints})")
+    result = analyze(source)
+    assert result["diagnostics"] == []
+    assert result["kernels"][0]["status"] == "PASS"
+    result = analyze(source.replace("contraction = start * B + tl.arange(0, B)",
+                                    "contraction = tl.arange(0, start + 16)"))
+    assert any(item.code == "TRITON002" and item.classification == Classification.CONFIRMED
+               for item in result["diagnostics"])
+
+
+@pytest.mark.parametrize("iterator", ["range", "tl.range", "tl.static_range"])
+@pytest.mark.parametrize("bound", ["3", "tl.cdiv(K + B, div=B)", "tl.cdiv(x=K + B, div=B)"])
+def test_later_loop_iteration_retains_proven_out_of_bounds_failure(iterator, bound):
+    result = analyze(SOURCE.replace("range(tl.cdiv(K, B))", f"{iterator}({bound})"))
     assert any(item.code == "TRITON005" and item.classification == Classification.CONFIRMED
                for item in result["diagnostics"])
+
+
+def test_grid_intrinsic_loop_bound_retains_later_out_of_bounds_failure():
+    source = SOURCE.replace("range(tl.cdiv(K, B))",
+                            "tl.range(tl.program_id(2), 3, tl.num_programs(2))")
+    result = analyze(source)
+    assert any(item.code == "TRITON005" and item.classification == Classification.CONFIRMED
+               for item in result["diagnostics"])
+
+
+def test_imported_static_range_alias_retains_loop_support():
+    source = SOURCE.replace("import triton.language as tl",
+                            "import triton.language as tl\n"
+                            "from triton.language import static_range")
+    result = analyze(source.replace("range(tl.cdiv(K, B))", "static_range(tl.cdiv(K, B))"))
+    assert result["diagnostics"] == []
+    assert result["kernels"][0]["status"] == "PASS"
 
 
 def test_kernel_loop_index_does_not_become_arange_constexpr():
