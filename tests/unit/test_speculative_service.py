@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import signal
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -343,3 +344,13 @@ def test_spawn_error_releases_memory_and_worker_slot(controlled_service, monkeyp
     assert not speculative._RESERVATIONS
     assert service._slots.acquire(blocking=False)
     service._slots.release()
+
+
+def test_memory_scopes_rss_to_self_process_tree_not_unrelated_host_pids():
+    rss, available = speculative._memory()
+    assert rss > 0
+    assert available > 0
+    assert os.getpid() in speculative._descendant_pids(os.getpid())
+    assert 1 not in speculative._descendant_pids(os.getpid())
+    # Shared-host guard: own process RSS must be far smaller than full /proc sum when PID 1 exists.
+    assert rss < 10 * 1024 ** 3

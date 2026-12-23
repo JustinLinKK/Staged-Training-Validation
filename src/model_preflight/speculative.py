@@ -30,11 +30,34 @@ _RESOURCE_LOCK = threading.Lock()
 _RESERVATIONS: dict[str, int] = {}
 
 
-def _memory() -> tuple[int, int]:
-    rss = 0
-    for path in Path("/proc").glob("[0-9]*/statm"):
+def _descendant_pids(root_pid: int) -> set[int]:
+    children: dict[int, list[int]] = {}
+    for path in Path("/proc").glob("[0-9]*/stat"):
         with suppress(OSError, ValueError, IndexError):
-            rss += int(path.read_text().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+            raw = path.read_text()
+            rparen = raw.rfind(")")
+            if rparen == -1:
+                continue
+            pid = int(path.parent.name)
+            ppid = int(raw[rparen + 2:].split()[1])
+            children.setdefault(ppid, []).append(pid)
+    owned = {root_pid}
+    stack = [root_pid]
+    while stack:
+        current = stack.pop()
+        for child in children.get(current, ()):
+            if child not in owned:
+                owned.add(child)
+                stack.append(child)
+    return owned
+
+
+def _memory() -> tuple[int, int]:
+    page_size = os.sysconf("SC_PAGE_SIZE")
+    rss = 0
+    for pid in _descendant_pids(os.getpid()):
+        with suppress(OSError, ValueError, IndexError):
+            rss += int(Path(f"/proc/{pid}/statm").read_text().split()[1]) * page_size
     available = next(int(line.split()[1]) * 1024
                      for line in Path("/proc/meminfo").read_text().splitlines()
                      if line.startswith("MemAvailable:"))
